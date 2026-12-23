@@ -35,37 +35,51 @@ const KIND_VALUE: u8 = 1;
 const KIND_TOMBSTONE: u8 = 2;
 
 /// Writes `entries`, which must be in strictly increasing key order, to a new SSTable at
-/// `path` and fsyncs it, returning its size in bytes. A `None` value is a tombstone.
+/// `path` and fsyncs it. A `None` value is a tombstone.
 pub fn write<'a>(
     path: &Path,
     entries: impl IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
-) -> Result<u64> {
-    let mut writer = Writer {
-        out: BufWriter::new(File::create(path)?),
-        offset: 0,
-        block: Vec::with_capacity(2 * BLOCK_SIZE),
-        last_key: Vec::new(),
-        index: Vec::new(),
-    };
+) -> Result<Summary> {
+    let mut writer = Writer::create(path)?;
     for (key, value) in entries {
         writer.add(key, value)?;
     }
-    let (file, len) = writer.finish()?;
-    file.sync_all()?;
-    Ok(len)
+    writer.finish()
 }
 
-struct Writer {
+/// What a finished [`Writer`] wrote.
+#[derive(Debug, Clone, Copy)]
+pub struct Summary {
+    /// Keys written, counting tombstones.
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+/// Writes one SSTable, entry by entry.
+pub struct Writer {
     out: BufWriter<File>,
     /// Bytes written to `out` so far, i.e. where the next block starts.
     offset: u64,
     block: Vec<u8>,
     last_key: Vec<u8>,
     index: Vec<u8>,
+    entries: u64,
 }
 
 impl Writer {
-    fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
+    pub fn create(path: &Path) -> Result<Writer> {
+        Ok(Writer {
+            out: BufWriter::new(File::create(path)?),
+            offset: 0,
+            block: Vec::with_capacity(2 * BLOCK_SIZE),
+            last_key: Vec::new(),
+            index: Vec::new(),
+            entries: 0,
+        })
+    }
+
+    /// Keys must be added in strictly increasing order. A `None` value is a tombstone.
+    pub fn add(&mut self, key: &[u8], value: Option<&[u8]>) -> io::Result<()> {
         debug_assert!(
             (self.offset == 0 && self.block.is_empty()) || key > self.last_key.as_slice(),
             "SSTable keys must be strictly increasing"
@@ -83,6 +97,7 @@ impl Writer {
         self.block.extend_from_slice(value);
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
+        self.entries += 1;
         if self.block.len() >= BLOCK_SIZE {
             self.finish_block()?;
         }
@@ -106,8 +121,8 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes the index and footer, returning the file and its total length.
-    fn finish(mut self) -> io::Result<(File, u64)> {
+    /// Writes the index and footer, and fsyncs the file.
+    pub fn finish(mut self) -> Result<Summary> {
         if !self.block.is_empty() {
             self.finish_block()?;
         }
@@ -118,12 +133,14 @@ impl Writer {
         self.out
             .write_all(&(self.index.len() as u64).to_le_bytes())?;
         self.out.write_all(&MAGIC)?;
-        let len = self.offset + self.index.len() as u64 + FOOTER_LEN as u64;
-        let file = self
-            .out
+        self.out
             .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
-        Ok((file, len))
+            .map_err(io::IntoInnerError::into_error)?
+            .sync_all()?;
+        Ok(Summary {
+            entries: self.entries,
+            bytes: self.offset + self.index.len() as u64 + FOOTER_LEN as u64,
+        })
     }
 }
 

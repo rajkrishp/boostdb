@@ -41,6 +41,8 @@ const ROWS: &[Row] = &[
     Metric("sync_write_ops_per_sec", "Write throughput, sync on (ops/s)", OpsPerSec, Higher),
     Metric("overwrite_ops_per_sec", "Overwrite throughput (ops/s)", OpsPerSec, Higher),
     Metric("delete_ops_per_sec", "Delete throughput (ops/s)", OpsPerSec, Higher),
+    Metric("put_p99_us", "Write p99, sync off, during overwrite", Micros, Lower),
+    Metric("put_max_ms", "Longest single write, during overwrite", Millis, Lower),
     Metric("write_amp_load", "Write amplification, load", Ratio, Lower),
     Metric("write_amp_overwrite", "Write amplification, overwrite", Ratio, Lower),
     Heading("Reads"),

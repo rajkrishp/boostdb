@@ -184,12 +184,22 @@ fn overwrite(dir: &Path, args: &Args, out: &mut Output) {
     let mut rng = Rng::new(args.get("seed", 0));
     let db = open(dir, false);
     let before = counters(&db);
+    // Timed here and not in `load`, where the samples would add to the peak memory.
+    let mut samples = Vec::with_capacity(ops as usize);
     let start = Instant::now();
     for version in 1..=ops {
         let i = rng.below(n);
-        db.put(&key(i), &value(i, version, VALUE_LEN)).unwrap();
+        let (k, v) = (key(i), value(i, version, VALUE_LEN));
+        let t = Instant::now();
+        db.put(&k, &v).unwrap();
+        samples.push(t.elapsed().as_nanos() as u64);
     }
     out.duration("elapsed_ns", start.elapsed());
+    out.push(
+        "put_max_ns",
+        samples.iter().max().map_or(0.0, |&ns| ns as f64),
+    );
+    out.percentiles("put_", &mut samples);
     out.stats("stats.", &db, before);
 }
 
@@ -243,16 +253,20 @@ struct Counters {
     wal_bytes_written: u64,
     sstable_bytes_written: u64,
     flushes: u64,
+    compaction_bytes_written: u64,
+    compactions: u64,
 }
 
 impl Counters {
-    fn fields(self) -> [(&'static str, u64); 5] {
+    fn fields(self) -> [(&'static str, u64); 7] {
         [
             ("sstables_checked", self.sstables_checked),
             ("blocks_read", self.blocks_read),
             ("wal_bytes_written", self.wal_bytes_written),
             ("sstable_bytes_written", self.sstable_bytes_written),
             ("flushes", self.flushes),
+            ("compaction_bytes_written", self.compaction_bytes_written),
+            ("compactions", self.compactions),
         ]
     }
 
@@ -263,6 +277,11 @@ impl Counters {
             wal_bytes_written: f(self.wal_bytes_written, other.wal_bytes_written),
             sstable_bytes_written: f(self.sstable_bytes_written, other.sstable_bytes_written),
             flushes: f(self.flushes, other.flushes),
+            compaction_bytes_written: f(
+                self.compaction_bytes_written,
+                other.compaction_bytes_written,
+            ),
+            compactions: f(self.compactions, other.compactions),
         }
     }
 
@@ -284,6 +303,14 @@ fn counters(db: &Db) -> Option<Counters> {
         wal_bytes_written: s.wal_bytes_written,
         sstable_bytes_written: s.sstable_bytes_written,
         flushes: s.flushes,
+        #[cfg(feature = "compaction")]
+        compaction_bytes_written: s.compaction_bytes_written,
+        #[cfg(feature = "compaction")]
+        compactions: s.compactions,
+        #[cfg(not(feature = "compaction"))]
+        compaction_bytes_written: 0,
+        #[cfg(not(feature = "compaction"))]
+        compactions: 0,
     })
 }
 

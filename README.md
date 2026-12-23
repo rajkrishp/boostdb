@@ -39,22 +39,47 @@ println!("{:?}", db.stats()); // counters: SSTables checked, blocks read, bytes 
  get        ──► MemTable ──► newest .sst ──► … ──► oldest .sst     (first hit wins, tombstones included)
  scan       ──► k-way merge of MemTable + every .sst, newest source wins per key, tombstones dropped
 
- open       ──► open every .sst ──► delete logs already flushed ──► replay the remaining log
+ flush      ──► compaction due? ──► merge several .sst into one, dropping dead data
+
+ open       ──► read MANIFEST ──► open the .sst files it lists ──► replay the log ──► delete leftovers
 ```
 
 Writes go to the log and then the memtable. Before a write, if the memtable holds more than
 `Options::memtable_flush_threshold` bytes (default 4 MiB) of keys and values, it is written out
 as an immutable SSTable and a fresh log and memtable take over. Flushing before the write, not
-after, means an `Err` from `put`/`delete` always means the write was not applied.
+after, means that when a flush or compaction fails, the write that hit the error was not
+applied. (If the log's own write or fsync fails, the write may still turn up after a reopen.)
+
+### Compaction
+
+Every flush adds an SSTable, reads have to check them all, and overwritten or deleted data
+stays in the older ones. After each flush, `src/compaction.rs` checks two rules and merges
+until neither applies:
+
+- **Tiers:** a flushed memtable is in tier 0. When a tier has four tables, they are merged
+  into one table of the next tier. This keeps the number of tables roughly logarithmic.
+- **Dead data:** each entry in a newer table makes at most one entry in the oldest table
+  obsolete. Once the newer tables hold a quarter as many entries as the oldest, everything is
+  merged into one table. This bounds dead data in the SSTables at about a quarter of the live
+  data. Tombstones count too, so it covers deletes.
+
+A merge keeps the newest entry for each key. It drops tombstones only if it includes the
+oldest table; otherwise an older table may still hold a value that the tombstone hides.
+
+Compaction runs inside the write that triggered it, holding the database's lock, so that write
+and any concurrent reads wait for it: up to the time it takes to rewrite the whole database.
+`Db::compact()` merges everything on demand, and `Options::auto_compaction` turns the rules off.
 
 | File | Role |
 |---|---|
-| `src/db.rs` | Public `Db` API, directory locking, flushing, recovery on open |
+| `src/db.rs` | Public `Db` API, directory locking, flushing, installing compactions, recovery on open |
 | `src/wal.rs` | Write-ahead log: record format, checksums, torn-tail truncation |
 | `src/memtable.rs` | Sorted in-memory table with tombstones for deletes |
 | `src/sstable.rs` | SSTable writer and reader: data blocks, block index, footer |
-| `src/merge.rs` | K-way merge of sorted sources for scans, newest source wins |
-| `src/crc32.rs` | CRC-32 checksum for log records and SSTable blocks |
+| `src/compaction.rs` | Picks which SSTables to merge, and merges them |
+| `src/manifest.rs` | The list of live SSTables, replaced atomically |
+| `src/merge.rs` | K-way merge of sorted sources for scans and compaction, newest source wins |
+| `src/crc32.rs` | CRC-32 checksum for log records, SSTable blocks and the manifest |
 | `src/main.rs` | Interactive shell |
 | `bench/` | Benchmark harness and `run_all.sh` (see [Benchmarks](#benchmarks)) |
 
@@ -66,26 +91,42 @@ All integers are little-endian.
 
 ```text
 LOCK          exclusive OS lock held while a Db is open
-000007.log    write-ahead log behind the current memtable
-000006.sst    SSTables, one per flushed memtable; a higher number is newer
-000003.sst
+MANIFEST      which SSTables are live, newest first, and the current log's number
+000009.log    write-ahead log behind the current memtable
+000008.sst    SSTables: a flushed memtable, or several older SSTables merged into one
+000007.sst
 ```
 
-Each memtable is backed by one log, and flushing it writes an SSTable with **the same number
-as that log**. A flush of log *N*:
+Logs and SSTables share one sequence of numbers. A number says nothing about an SSTable's age,
+since a merged table is newer as a file than data that supersedes it; the MANIFEST's order does.
 
-1. writes `N.sst.tmp`, fsyncs it, renames it to `N.sst`, fsyncs the directory;
-2. creates `N+1.log`, fsyncs the directory, switches writes to it;
-3. deletes `N.log`.
+Flushes and compactions change the set of live files the same way:
 
-On open, any log numbered at or below the newest SSTable has already been flushed, so it is
-deleted rather than replayed, and leftover `.sst.tmp` files are deleted. A crash at any point
-in a flush therefore neither loses writes (the log is deleted only after the SSTable is
-durable) nor replays them twice (a flushed log is recognized by its number). If a flush fails
-after the rename may have happened, the database refuses further writes until it is reopened,
-since appending to a log that a reopen would treat as flushed could lose those writes.
+1. write the new files (the SSTable and, for a flush, the next log) and fsync them;
+2. write the new manifest to `MANIFEST.tmp`, fsync it, and rename it over `MANIFEST`;
+3. delete the files it no longer lists.
 
-A data directory from before logs were numbered (`wal.log`) is picked up as `000001.log`.
+The rename is the moment the change takes effect. A crash before it leaves new files that
+aren't listed, and a crash after it leaves old ones; open deletes both, so neither loses writes
+or applies them twice. If step 2 fails, the database refuses further writes until it is
+reopened, since the log it is appending to may no longer be the one a reopen would replay. If a
+listed file is missing or the manifest fails its checksum, open returns `Error::Corruption` and
+deletes nothing.
+
+A directory from before there was a manifest is given one on open: there, each SSTable had the
+number of the log it was flushed from, so a higher number was newer. `wal.log`, from before logs
+were numbered, is picked up as `000001.log`. Older versions can't read a directory once this
+version has written to it.
+
+### MANIFEST format
+
+```text
+| magic: "BSTMANI1" | log_number: u64 | table_count: u32 | table ... | crc32: u32 |
+table = | number: u64 | tier: u32 | entries: u64 |
+```
+
+The CRC covers everything before it. The whole file is rewritten for every change; it takes 20
+bytes per SSTable, and there are only a handful.
 
 ### WAL record format
 
@@ -153,7 +194,7 @@ times by default, and the median is reported.
 | Open the loaded database | recovery time, peak memory |
 | Point reads, half hits and half misses | p50/p99 latency of each, SSTables checked and blocks read per get |
 | Range scans of about 100 keys | p50/p99 latency, blocks read per scan |
-| Overwrite: 1M writes to random existing keys | throughput, write and space amplification, then read latency and SSTables per get |
+| Overwrite: 1M writes to random existing keys | throughput, p99 and longest single write, write and space amplification, then read latency and SSTables per get |
 | Delete half the keys | throughput, space amplification |
 | Crash check: SIGKILL a writer (sync on) at random moments, 20 times | acknowledged writes lost, failed reopens |
 
@@ -162,10 +203,13 @@ they come out the same on any machine. Timings depend on the machine; each JSON 
 the CPU, memory, OS and rustc it ran with.
 
 The counters come from `Db::stats()`, which parts before it don't have: `run_all.sh` builds
-the harness without its `stats` feature for those, and their counters are `null`. The crash
+the harness without its `stats` feature for those, and their counters are `null`. Where
+compaction has got to when a workload ends depends on the number of keys, so SSTable counts
+and space amplification go up and down with `--keys` rather than following a smooth line. The crash
 check kills the process, not the machine, so it tests recovery logic rather than whether
 fsync reaches the disk. Its values are 16 KiB so that writes cross the 4 MiB flush threshold
-and kills land during flushes too.
+and kills land during flushes too. (`tests/crash.rs` does the same for compactions, with a
+smaller threshold.)
 
 The JSON schema is versioned (`schema_version`). Adding a metric keeps the version; renaming
 or changing one bumps it.
@@ -174,8 +218,8 @@ or changing one bumps it.
 
 1. ~~**SSTables:** flush the memtable to immutable sorted files when it grows large, then truncate the WAL.~~ Done.
 2. ~~**Read path across levels:** check the memtable, then SSTables from newest to oldest.~~ Done.
-3. **Compaction:** merge SSTables to drop overwritten values and tombstones. Needs a MANIFEST: once one merged table replaces several, file numbers alone no longer give each table's age, and the swap must be atomic.
+3. ~~**Compaction:** merge SSTables to drop overwritten values and tombstones, with a MANIFEST to swap them atomically.~~ Done.
 4. **Bloom filters:** skip SSTables that can't contain a key (the block index already exists).
-5. **Iterators and snapshots:** streaming scans and consistent point-in-time reads (MVCC sequence numbers).
+5. **Iterators and snapshots:** streaming scans and consistent point-in-time reads (MVCC sequence numbers). Compaction can then move to a background thread.
 6. **Batches and transactions:** atomic multi-key writes.
 7. **Network server:** a simple TCP protocol so other processes can talk to boostdb.

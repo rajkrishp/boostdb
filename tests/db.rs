@@ -9,9 +9,11 @@ fn kv(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
     (k.as_bytes().to_vec(), v.as_bytes().to_vec())
 }
 
+/// Without automatic compaction, so that tests can build exact layouts of SSTables.
 fn with_threshold(memtable_flush_threshold: usize) -> Options {
     Options {
         memtable_flush_threshold,
+        auto_compaction: false,
         ..Options::default()
     }
 }
@@ -277,10 +279,24 @@ fn scan_merges_memtable_and_multiple_sstables() {
     check(&Db::open(dir.path()).unwrap());
 }
 
-/// Random puts and deletes, with frequent flushes and occasional reopens, checked against
-/// a `BTreeMap`.
+/// Removes the manifest, leaving a directory as versions from before manifests did.
+fn remove_manifest(dir: &Path) {
+    fs::remove_file(dir.join("MANIFEST")).unwrap();
+}
+
 #[test]
 fn matches_a_model_across_flushes_and_reopens() {
+    check_against_model(false);
+}
+
+#[test]
+fn matches_a_model_across_compactions_and_reopens() {
+    check_against_model(true);
+}
+
+/// Random puts and deletes, with frequent flushes and occasional reopens, checked against
+/// a `BTreeMap`.
+fn check_against_model(auto_compaction: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
@@ -295,6 +311,7 @@ fn matches_a_model_across_flushes_and_reopens() {
     for round in 0..4 {
         let options = Options {
             sync_writes: false, // a clean close loses nothing, and per-write fsyncs are slow
+            auto_compaction,
             ..with_threshold(1000)
         };
         let db = Db::open_with(dir.path(), options).unwrap();
@@ -307,6 +324,14 @@ fn matches_a_model_across_flushes_and_reopens() {
                 let v = format!("r{round}-{i}-{}", "x".repeat(rand(40) as usize)).into_bytes();
                 db.put(&k, &v).unwrap();
                 model.insert(k, v);
+            }
+            if i % 100 == 0 {
+                let k = key(rand(85));
+                assert_eq!(db.get(&k).unwrap().as_ref(), model.get(&k));
+            }
+            if auto_compaction && rand(300) == 0 {
+                db.compact().unwrap();
+                assert_eq!(files(dir.path(), "sst").len(), 1);
             }
         }
         for i in 0..85 {
@@ -323,8 +348,14 @@ fn matches_a_model_across_flushes_and_reopens() {
         }
         let all: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         assert_eq!(db.scan(None, None).unwrap(), all);
+        assert_eq!(db.stats().compactions > 0, auto_compaction);
     }
-    assert!(files(dir.path(), "sst").len() > 10);
+    let tables = files(dir.path(), "sst").len();
+    if auto_compaction {
+        assert!(tables < 6, "{tables} SSTables");
+    } else {
+        assert!(tables > 10, "{tables} SSTables");
+    }
 }
 
 /// Leaves `dir` with `000001.sst` holding a=1, c=3 and a tombstone for b, and
@@ -355,6 +386,7 @@ fn crash_after_sstable_write_before_log_reset() {
     // the old one deleted.
     fs::remove_file(dir.path().join("000002.log")).unwrap();
     fs::write(dir.path().join("000001.log"), &old_log).unwrap();
+    remove_manifest(dir.path()); // with a manifest, the next log always comes first
 
     let db = Db::open(dir.path()).unwrap();
     assert_eq!(
@@ -416,6 +448,7 @@ fn legacy_wal_file_is_picked_up() {
         db.put(b"a", b"1").unwrap();
     }
     fs::rename(dir.path().join("000001.log"), dir.path().join("wal.log")).unwrap();
+    remove_manifest(dir.path());
 
     let db = Db::open(dir.path()).unwrap();
     assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));

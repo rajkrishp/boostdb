@@ -3,11 +3,14 @@
 //! Writes go to a write-ahead log (for durability) and then into an in-memory sorted
 //! table (for fast reads). When that table grows large it is flushed to an immutable
 //! sorted file on disk (an SSTable), and reads consult the memtable and then the SSTables
-//! from newest to oldest. See `README.md` for the architecture and roadmap.
+//! from newest to oldest. Compaction merges SSTables to keep them few and to drop dead
+//! data. See `README.md` for the architecture and roadmap.
 
+mod compaction;
 mod crc32;
 mod db;
 mod error;
+mod manifest;
 mod memtable;
 mod merge;
 mod sstable;

@@ -10,10 +10,12 @@ publish = false
 [workspace]
 
 [features]
-default = ["stats"]
+default = ["compaction"]
 # Read internal counters through `Db::stats()`, which older parts don't have.
 # run_all.sh builds with `--no-default-features` for those, and the counters come out null.
 stats = []
+# The compaction counters in it, which arrived later still.
+compaction = ["stats"]
 
 [dependencies]
 boostdb = { path = ".." }
