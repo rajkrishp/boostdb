@@ -219,6 +219,9 @@ fn change(old: f64, new: f64, unit: Unit, better: Better) -> String {
         format!("{factor:.1}× {word}")
     } else {
         let percent = ((new - old) / old * 100.0).abs();
+        if percent < 0.5 {
+            return "same".to_string();
+        }
         format!("{percent:.0}% {word}")
     }
 }
@@ -266,6 +269,7 @@ mod tests {
         assert_eq!(change(100.0, 150.0, Micros, Lower), "50% worse");
         assert_eq!(change(100.0, 300.0, OpsPerSec, Higher), "3.0× better");
         assert_eq!(change(1.0, 1.02, Ratio, Lower), "2% worse");
+        assert_eq!(change(1000.0, 999.0, Bytes, Lower), "same");
         assert_eq!(change(0.0, 3.0, Count, Lower), "worse");
         assert_eq!(change(1.0, 316.8, Micros, Lower), "317× worse");
     }

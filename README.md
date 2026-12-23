@@ -60,8 +60,8 @@ until neither applies:
   into one table of the next tier. This keeps the number of tables roughly logarithmic.
 - **Dead data:** each entry in a newer table makes at most one entry in the oldest table
   obsolete. Once the newer tables hold a quarter as many entries as the oldest, everything is
-  merged into one table. This bounds dead data in the SSTables at about a quarter of the live
-  data. Tombstones count too, so it covers deletes.
+  merged into one table. This bounds the dead entries in the SSTables at about a quarter of
+  the oldest table's. Tombstones count too, so it covers deletes.
 
 A merge keeps the newest entry for each key. It drops tombstones only if it includes the
 oldest table; otherwise an older table may still hold a value that the tombstone hides.
