@@ -16,6 +16,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
+use crate::bloom::Filter;
 use crate::error::Result;
 use crate::manifest::TableMeta;
 use crate::merge::MergeIter;
@@ -48,15 +49,17 @@ pub fn pick(tables: &[TableMeta]) -> Option<Range<usize>> {
 
 /// Merges `tables`, newest first, into a new SSTable at `path`, keeping only the newest
 /// entry for each key. Pass `drop_tombstones` only if no older table exists: otherwise a
-/// tombstone may still be hiding a value in it.
+/// tombstone may still be hiding a value in it. `filter` must be empty, with room for the
+/// keys of all `tables`.
 pub fn merge<'a>(
     tables: impl IntoIterator<Item = &'a SsTable>,
     path: &Path,
     drop_tombstones: bool,
+    filter: Option<Filter>,
 ) -> Result<Summary> {
     let sources = tables.into_iter().map(|t| t.range(None, None)).collect();
     let write = || {
-        let mut writer = Writer::create(path)?;
+        let mut writer = Writer::create(path, filter)?;
         for entry in MergeIter::new(sources) {
             let (key, value) = entry?;
             if value.is_some() || !drop_tombstones {

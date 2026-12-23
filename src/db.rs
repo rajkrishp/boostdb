@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::Entry;
+use crate::bloom::{self, Filter};
 use crate::compaction;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, TableMeta};
@@ -39,6 +40,10 @@ pub struct Options {
     pub memtable_flush_threshold: usize,
     /// Merge SSTables as they accumulate. With `false`, only [`Db::compact`] merges them.
     pub auto_compaction: bool,
+    /// Size of the bloom filters that let `get` skip SSTables without the key, held in memory.
+    /// At the default 10 bits, about 0.8% of the tables that could be skipped are not; more
+    /// bits lower that. 0 writes SSTables without filters.
+    pub bloom_bits_per_key: usize,
 }
 
 impl Default for Options {
@@ -47,6 +52,7 @@ impl Default for Options {
             sync_writes: true,
             memtable_flush_threshold: 4 * 1024 * 1024,
             auto_compaction: true,
+            bloom_bits_per_key: 10,
         }
     }
 }
@@ -55,8 +61,13 @@ impl Default for Options {
 /// amplification in units that, unlike timings, come out the same on every machine.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// SSTables that `get` looked in, newest first, until one held the key.
+    /// SSTables that `get` considered, newest first, until one held the key.
     pub sstables_checked: u64,
+    /// Of those, the ones skipped because their bloom filter ruled the key out.
+    pub filter_skips: u64,
+    /// Of those, the ones searched in vain because their bloom filter did not rule the key
+    /// out. Doesn't count tables without a filter.
+    pub filter_false_positives: u64,
     /// SSTable data blocks read from disk by `get` and `scan` (not by compaction).
     pub blocks_read: u64,
     /// Bytes appended to write-ahead logs.
@@ -250,11 +261,17 @@ impl Db {
             return Ok(value.map(<[u8]>::to_vec));
         }
         let inner = &mut *guard;
+        let hash = bloom::hash(key);
         for table in &inner.tables {
             inner.stats.sstables_checked += 1;
+            if !table.sst.may_contain(hash) {
+                inner.stats.filter_skips += 1;
+                continue;
+            }
             if let Some(value) = table.sst.get(key)? {
                 return Ok(value);
             }
+            inner.stats.filter_false_positives += u64::from(table.sst.has_filter());
         }
         Ok(None)
     }
@@ -330,7 +347,11 @@ impl Db {
     fn flush(&self, inner: &mut Inner) -> Result<()> {
         let number = inner.wal_number;
         let table_path = self.file_path(number, Kind::Table);
-        let written = sstable::write(&table_path, inner.memtable.range(None, None))?;
+        let written = sstable::write(
+            &table_path,
+            inner.memtable.range(None, None),
+            self.new_filter(inner.memtable.len() as u64),
+        )?;
         let table = Table {
             meta: TableMeta {
                 number,
@@ -379,6 +400,8 @@ impl Db {
             inputs.iter().map(|t| &t.sst),
             &path,
             range.end == inner.tables.len(),
+            // Too big if the tables share keys, but how many is only known after the merge.
+            self.new_filter(inputs.iter().map(|t| t.meta.entries).sum()),
         )?;
         let merged = if written.entries > 0 {
             Some(Table {
@@ -423,6 +446,10 @@ impl Db {
         Manifest { log_number, tables }
             .write(&self.path)
             .inspect_err(|_| inner.wal.poison())
+    }
+
+    fn new_filter(&self, keys: u64) -> Option<Filter> {
+        Filter::new(keys, self.options.bloom_bits_per_key)
     }
 
     fn file_path(&self, number: u64, kind: Kind) -> PathBuf {

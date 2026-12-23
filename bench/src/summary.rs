@@ -15,6 +15,7 @@ enum Unit {
     Ratio,
     Count,
     Avg,
+    Percent,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,6 +55,7 @@ const ROWS: &[Row] = &[
     Metric("sstables_per_get_miss", "SSTables checked per get miss", Avg, Lower),
     Metric("blocks_per_get_hit", "Blocks read per get hit", Avg, Lower),
     Metric("blocks_per_get_miss", "Blocks read per get miss", Avg, Lower),
+    Metric("filter_false_positive_percent", "Bloom filter false positives", Percent, Lower),
     Metric("get_hit_after_overwrite_p50_us", "Get hit p50 after overwrite", Micros, Lower),
     Metric("get_hit_after_overwrite_p99_us", "Get hit p99 after overwrite", Micros, Lower),
     Metric("sstables_per_get_hit_after_overwrite", "SSTables checked per get hit after overwrite", Avg, Lower),
@@ -203,7 +205,7 @@ fn render(runs: &[(String, Value)]) -> String {
 }
 
 fn change(old: f64, new: f64, unit: Unit, better: Better) -> String {
-    let exact = matches!(unit, Count | Avg | Ratio | Bytes);
+    let exact = matches!(unit, Count | Avg | Ratio | Bytes | Percent);
     if old == new || (!exact && (new - old).abs() <= NOISE * old.abs()) {
         return "same".to_string();
     }
@@ -236,6 +238,7 @@ fn format(v: f64, unit: Unit) -> String {
         Millis => format!("{v:.0} ms"),
         Ratio => format!("{v:.2}×"),
         Avg => format!("{v:.2}"),
+        Percent => format!("{v:.2}%"),
     }
 }
 

@@ -312,6 +312,8 @@ fn check_against_model(auto_compaction: bool) {
         let options = Options {
             sync_writes: false, // a clean close loses nothing, and per-write fsyncs are slow
             auto_compaction,
+            // Tables with good filters, without any, and with ones that are often wrong.
+            bloom_bits_per_key: [10, 0, 1, 10][round],
             ..with_threshold(1000)
         };
         let db = Db::open_with(dir.path(), options).unwrap();
@@ -458,7 +460,11 @@ fn legacy_wal_file_is_picked_up() {
 #[test]
 fn stats_count_reads_and_bytes_written() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Db::open_with(dir.path(), flush_every_write()).unwrap();
+    let options = Options {
+        bloom_bits_per_key: 0, // so that every table that could hold a key is read
+        ..flush_every_write()
+    };
+    let db = Db::open_with(dir.path(), options).unwrap();
     assert_eq!(db.stats(), Default::default());
 
     // Each log record is an 8-byte header, 9 bytes of kind and lengths, then key and value.
@@ -490,4 +496,68 @@ fn stats_count_reads_and_bytes_written() {
     // A scan reads every block of every table.
     assert_eq!(db.scan(None, None).unwrap().len(), 2);
     assert_eq!(db.stats().blocks_read, 4);
+}
+
+/// Five tables of ten keys each: "key00" to "key09" in the oldest, and so on.
+fn five_tables(dir: &Path, bloom_bits_per_key: usize) -> Db {
+    let options = Options {
+        bloom_bits_per_key,
+        ..with_threshold(149) // passed by ten entries of 5 + 10 bytes
+    };
+    let db = Db::open_with(dir, options).unwrap();
+    for i in 0..51 {
+        db.put(format!("key{i:02}").as_bytes(), &[b'v'; 10])
+            .unwrap();
+    }
+    assert_eq!(files(dir, "sst").len(), 5);
+    db
+}
+
+#[test]
+fn filters_skip_tables_without_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = five_tables(dir.path(), 20);
+    for i in 0..50 {
+        let key = format!("key{i:02}");
+        assert_eq!(db.get(key.as_bytes()).unwrap(), Some(vec![b'v'; 10]));
+    }
+    let hits = db.stats();
+    // Tables are checked from the newest: one for its own keys, five for the oldest's.
+    assert_eq!(hits.sstables_checked, 10 * (1 + 2 + 3 + 4 + 5));
+    // Each check ends in a skip, a false positive, or one of the 50 hits.
+    assert_eq!(
+        hits.filter_skips + hits.filter_false_positives,
+        hits.sstables_checked - 50
+    );
+    assert!(hits.filter_false_positives < 5, "{hits:?}");
+
+    for i in 0..1000 {
+        assert_eq!(db.get(format!("key{i:02}x").as_bytes()).unwrap(), None);
+    }
+    let misses = db.stats().sstables_checked - hits.sstables_checked;
+    let skips = db.stats().filter_skips - hits.filter_skips;
+    assert_eq!(misses, 5000);
+    assert!(skips > 4950, "{skips} skips");
+    assert!(db.stats().blocks_read < 50 + 55);
+}
+
+#[test]
+fn compaction_adds_filters_to_tables_without_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = five_tables(dir.path(), 0);
+    assert_eq!(db.get(b"key25x").unwrap(), None);
+    let stats = db.stats();
+    assert_eq!((stats.sstables_checked, stats.filter_skips), (5, 0));
+    assert_eq!(stats.filter_false_positives, 0);
+    drop(db);
+
+    let db = Db::open(dir.path()).unwrap();
+    assert_eq!(db.get(b"key25x").unwrap(), None);
+    assert_eq!(db.stats().filter_skips, 0);
+    db.compact().unwrap();
+    for i in 0..100 {
+        assert_eq!(db.get(format!("key{i:02}x").as_bytes()).unwrap(), None);
+    }
+    assert!(db.stats().filter_skips > 90, "{:?}", db.stats());
+    assert_eq!(db.scan(None, None).unwrap().len(), 51);
 }

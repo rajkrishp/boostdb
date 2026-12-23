@@ -17,6 +17,11 @@ impl MemTable {
         Self::default()
     }
 
+    /// Keys in the table, counting tombstones.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
         self.insert(key, Some(value));
     }

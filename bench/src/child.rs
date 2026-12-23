@@ -255,10 +255,12 @@ struct Counters {
     flushes: u64,
     compaction_bytes_written: u64,
     compactions: u64,
+    filter_skips: u64,
+    filter_false_positives: u64,
 }
 
 impl Counters {
-    fn fields(self) -> [(&'static str, u64); 7] {
+    fn fields(self) -> [(&'static str, u64); 9] {
         [
             ("sstables_checked", self.sstables_checked),
             ("blocks_read", self.blocks_read),
@@ -267,6 +269,8 @@ impl Counters {
             ("flushes", self.flushes),
             ("compaction_bytes_written", self.compaction_bytes_written),
             ("compactions", self.compactions),
+            ("filter_skips", self.filter_skips),
+            ("filter_false_positives", self.filter_false_positives),
         ]
     }
 
@@ -282,6 +286,8 @@ impl Counters {
                 other.compaction_bytes_written,
             ),
             compactions: f(self.compactions, other.compactions),
+            filter_skips: f(self.filter_skips, other.filter_skips),
+            filter_false_positives: f(self.filter_false_positives, other.filter_false_positives),
         }
     }
 
@@ -295,6 +301,7 @@ impl Counters {
 }
 
 #[cfg(feature = "stats")]
+#[allow(clippy::needless_update)] // needed when some of the features are off
 fn counters(db: &Db) -> Option<Counters> {
     let s = db.stats();
     Some(Counters {
@@ -307,10 +314,12 @@ fn counters(db: &Db) -> Option<Counters> {
         compaction_bytes_written: s.compaction_bytes_written,
         #[cfg(feature = "compaction")]
         compactions: s.compactions,
-        #[cfg(not(feature = "compaction"))]
-        compaction_bytes_written: 0,
-        #[cfg(not(feature = "compaction"))]
-        compactions: 0,
+        #[cfg(feature = "bloom")]
+        filter_skips: s.filter_skips,
+        #[cfg(feature = "bloom")]
+        filter_false_positives: s.filter_false_positives,
+        // Zero is right for a part from before there was such a thing to count.
+        ..Counters::default()
     })
 }
 
