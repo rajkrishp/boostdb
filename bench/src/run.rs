@@ -168,6 +168,9 @@ fn measure(cfg: &Config, work: &Path) -> Vec<(String, Value)> {
         );
     }
 
+    let rate = false_positive_rate(&reads);
+    m.put("filter_false_positive_percent", rate.map(|r| r * 100.0));
+
     progress(&format!(
         "{} range scans of ~{} keys",
         cfg.scan_ops, cfg.scan_len
@@ -406,6 +409,14 @@ fn ratio(runs: &[Report], numerator: &str, denominator: &str) -> Option<f64> {
         .map(|r| Some(r.get(numerator)? / r.get(denominator)?))
         .collect::<Option<Vec<_>>>()?;
     median_of(per_run.into_iter().filter(|x| x.is_finite()).collect())
+}
+
+/// The share of lookups in SSTables without the key that the bloom filters failed to prevent,
+/// or `None` if there are no filters.
+fn false_positive_rate(reads: &[Report]) -> Option<f64> {
+    let wrong = median(reads, "miss_stats.filter_false_positives")?;
+    let rate = wrong / (wrong + median(reads, "miss_stats.filter_skips")?);
+    rate.is_finite().then_some(rate)
 }
 
 fn sum(runs: &[Report], name: &str) -> f64 {

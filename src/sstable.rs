@@ -3,19 +3,24 @@
 //! Layout (all integers little-endian):
 //!
 //! ```text
-//! | data block 0 | data block 1 | ... | index block | footer |
+//! | data block 0 | data block 1 | ... | filter block | index block | footer |
 //!
-//! data block  = | entry ... | crc32: u32 |
-//! entry       = | kind: u8 | key_len: u32 | value_len: u32 | key ... | value ... |
-//! index block = | index entry ... | crc32: u32 |
-//! index entry = | last_key_len: u32 | last_key ... | block_offset: u64 | block_len: u32 |
-//! footer      = | index_offset: u64 | index_len: u64 | magic: [u8; 8] |
+//! data block   = | entry ... | crc32: u32 |
+//! entry        = | kind: u8 | key_len: u32 | value_len: u32 | key ... | value ... |
+//! filter block = | bloom filter (see `bloom.rs`) | crc32: u32 |
+//! index block  = | index entry ... | crc32: u32 |
+//! index entry  = | last_key_len: u32 | last_key ... | block_offset: u64 | block_len: u32 |
+//! footer       = | filter_len: u64 | index_offset: u64 | index_len: u64 | magic: [u8; 8] |
 //! ```
 //!
 //! Entries are in strictly increasing key order. `kind` is 1 for a value and 2 for a
 //! tombstone (whose `value_len` is 0). Each block's CRC covers the bytes before it, and
 //! `block_len` and `index_len` include the CRC. The index records every block's last key,
 //! so a lookup binary-searches it to find the one block that can hold a key.
+//!
+//! The filter block directly precedes the index, and is empty if the table has no filter.
+//! Tables from before there were filters have neither it nor `filter_len`, and end in
+//! `MAGIC_V1`.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -23,24 +28,28 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Entry;
+use crate::bloom::{self, Filter};
 use crate::crc32::crc32;
 use crate::error::{Error, Result};
 
 /// A data block is closed once its entries reach this many bytes.
 const BLOCK_SIZE: usize = 4096;
-const FOOTER_LEN: usize = 24;
+const FOOTER_LEN: usize = 32;
+const FOOTER_V1_LEN: usize = 24;
 const CRC_LEN: usize = 4;
-const MAGIC: [u8; 8] = *b"BSTABLE1";
+const MAGIC: [u8; 8] = *b"BSTABLE2";
+const MAGIC_V1: [u8; 8] = *b"BSTABLE1";
 const KIND_VALUE: u8 = 1;
 const KIND_TOMBSTONE: u8 = 2;
 
 /// Writes `entries`, which must be in strictly increasing key order, to a new SSTable at
-/// `path` and fsyncs it. A `None` value is a tombstone.
+/// `path` and fsyncs it. A `None` value is a tombstone. `filter` must be empty.
 pub fn write<'a>(
     path: &Path,
     entries: impl IntoIterator<Item = (&'a [u8], Option<&'a [u8]>)>,
+    filter: Option<Filter>,
 ) -> Result<Summary> {
-    let mut writer = Writer::create(path)?;
+    let mut writer = Writer::create(path, filter)?;
     for (key, value) in entries {
         writer.add(key, value)?;
     }
@@ -63,17 +72,20 @@ pub struct Writer {
     block: Vec<u8>,
     last_key: Vec<u8>,
     index: Vec<u8>,
+    filter: Option<Filter>,
     entries: u64,
 }
 
 impl Writer {
-    pub fn create(path: &Path) -> Result<Writer> {
+    /// The keys are added to `filter`, which should have room for as many as there will be.
+    pub fn create(path: &Path, filter: Option<Filter>) -> Result<Writer> {
         Ok(Writer {
             out: BufWriter::new(File::create(path)?),
             offset: 0,
             block: Vec::with_capacity(2 * BLOCK_SIZE),
             last_key: Vec::new(),
             index: Vec::new(),
+            filter,
             entries: 0,
         })
     }
@@ -97,6 +109,9 @@ impl Writer {
         self.block.extend_from_slice(value);
         self.last_key.clear();
         self.last_key.extend_from_slice(key);
+        if let Some(filter) = &mut self.filter {
+            filter.add(bloom::hash(key));
+        }
         self.entries += 1;
         if self.block.len() >= BLOCK_SIZE {
             self.finish_block()?;
@@ -121,15 +136,20 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes the index and footer, and fsyncs the file.
+    /// Writes the filter, index and footer, and fsyncs the file.
     pub fn finish(mut self) -> Result<Summary> {
         if !self.block.is_empty() {
             self.finish_block()?;
         }
-        let crc = crc32(&self.index);
-        self.index.extend_from_slice(&crc.to_le_bytes());
+        let filter = self
+            .filter
+            .map_or(Vec::new(), |filter| with_crc(filter.encode()));
+        self.index = with_crc(self.index);
+        self.out.write_all(&filter)?;
         self.out.write_all(&self.index)?;
-        self.out.write_all(&self.offset.to_le_bytes())?;
+        let index_offset = self.offset + filter.len() as u64;
+        self.out.write_all(&(filter.len() as u64).to_le_bytes())?;
+        self.out.write_all(&index_offset.to_le_bytes())?;
         self.out
             .write_all(&(self.index.len() as u64).to_le_bytes())?;
         self.out.write_all(&MAGIC)?;
@@ -139,16 +159,18 @@ impl Writer {
             .sync_all()?;
         Ok(Summary {
             entries: self.entries,
-            bytes: self.offset + self.index.len() as u64 + FOOTER_LEN as u64,
+            bytes: index_offset + self.index.len() as u64 + FOOTER_LEN as u64,
         })
     }
 }
 
-/// An open SSTable. Its index is held in memory; data blocks are read on demand.
+/// An open SSTable. Its index and filter are held in memory; data blocks are read on demand.
 pub struct SsTable {
     path: PathBuf,
     file: File,
     index: Vec<BlockHandle>,
+    /// `None` for tables written before there were filters, or with filters turned off.
+    filter: Option<Filter>,
     /// Data blocks read since the table was opened, for `Db::stats`.
     blocks_read: AtomicU64,
 }
@@ -164,31 +186,53 @@ impl SsTable {
         let corrupt = |what: &str| Error::Corruption(format!("{}: {what}", path.display()));
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
-        let Some(index_end) = file_len.checked_sub(FOOTER_LEN as u64) else {
+        let mut magic = [0; MAGIC.len()];
+        let Some(magic_offset) = file_len.checked_sub(magic.len() as u64) else {
+            return Err(corrupt("too short to be an SSTable"));
+        };
+        read_exact_at(&file, &mut magic, magic_offset)?;
+        let footer_len = match magic {
+            MAGIC => FOOTER_LEN,
+            MAGIC_V1 => FOOTER_V1_LEN,
+            _ => return Err(corrupt("bad magic number")),
+        };
+        let Some(index_end) = file_len.checked_sub(footer_len as u64) else {
             return Err(corrupt("too short to be an SSTable"));
         };
 
+        // An old footer has no filter length; leave it 0.
         let mut footer = [0; FOOTER_LEN];
-        read_exact_at(&file, &mut footer, index_end)?;
-        if footer[16..] != MAGIC {
-            return Err(corrupt("bad magic number"));
-        }
-        let index_offset = u64::from_le_bytes(footer[0..8].try_into().unwrap());
-        let index_len = u64::from_le_bytes(footer[8..16].try_into().unwrap());
-        if index_offset.checked_add(index_len) != Some(index_end) {
-            return Err(corrupt("footer does not match the file length"));
-        }
+        read_exact_at(&file, &mut footer[FOOTER_LEN - footer_len..], index_end)?;
+        let filter_len = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+        let index_offset = u64::from_le_bytes(footer[8..16].try_into().unwrap());
+        let index_len = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+        let data_end = match index_offset.checked_sub(filter_len) {
+            Some(data_end) if index_offset.checked_add(index_len) == Some(index_end) => data_end,
+            _ => return Err(corrupt("footer does not match the file length")),
+        };
 
         let mut index = vec![0; index_len as usize];
         read_exact_at(&file, &mut index, index_offset)?;
         let index = verify_crc(&index)
-            .and_then(|data| decode_index(data, index_offset))
+            .and_then(|data| decode_index(data, data_end))
             .ok_or_else(|| corrupt("index block is corrupt"))?;
+        let filter = if filter_len > 0 {
+            let mut block = vec![0; filter_len as usize];
+            read_exact_at(&file, &mut block, data_end)?;
+            let filter = verify_crc(&block).map(<[u8]>::len).and_then(|len| {
+                block.truncate(len); // decoded in place, since it can be big
+                Filter::decode(block)
+            });
+            Some(filter.ok_or_else(|| corrupt("filter block is corrupt"))?)
+        } else {
+            None
+        };
 
         Ok(SsTable {
             path: path.to_path_buf(),
             file,
             index,
+            filter,
             blocks_read: AtomicU64::new(0),
         })
     }
@@ -196,6 +240,15 @@ impl SsTable {
     /// Data blocks read from disk since the table was opened.
     pub fn blocks_read(&self) -> u64 {
         self.blocks_read.load(Ordering::Relaxed)
+    }
+
+    pub fn has_filter(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// `false` if the key with this [`bloom::hash`] is definitely not in this table.
+    pub fn may_contain(&self, hash: u64) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.may_contain(hash))
     }
 
     /// `None` if the key is not in this table, `Some(None)` if it holds a tombstone,
@@ -294,6 +347,13 @@ impl Iterator for Iter<'_> {
         self.done = true;
         None
     }
+}
+
+/// Appends the CRC-32 of `buf` to it.
+fn with_crc(mut buf: Vec<u8>) -> Vec<u8> {
+    let crc = crc32(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    buf
 }
 
 /// Returns the bytes before a trailing CRC-32 if they match it.
@@ -406,6 +466,7 @@ mod tests {
         write(
             path,
             entries.iter().map(|(k, v)| (k.as_slice(), v.as_deref())),
+            Filter::new(entries.len() as u64, 10),
         )
         .unwrap();
         SsTable::open(path).unwrap()
@@ -438,6 +499,49 @@ mod tests {
         }
         for missing in [&b""[..], b"a", b"key00010x", b"key99999", b"zzz"] {
             assert_eq!(table.get(missing).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn filter_covers_every_key_and_rules_out_most_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = sample();
+        let table = build(&dir.path().join("t.sst"), &entries);
+        assert!(table.has_filter());
+        assert!(
+            entries
+                .iter()
+                .all(|(key, _)| table.may_contain(bloom::hash(key)))
+        );
+        let maybes = (2000..12_000)
+            .filter(|i| table.may_contain(bloom::hash(format!("key{i:05}").as_bytes())))
+            .count();
+        assert!(maybes < 200, "{maybes} of 10000");
+    }
+
+    #[test]
+    fn tables_without_a_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sst");
+        let entries = sample();
+        let refs = entries.iter().map(|(k, v)| (k.as_slice(), v.as_deref()));
+        write(&path, refs, None).unwrap();
+
+        // The layout from before filters differs only in the footer.
+        let mut data = std::fs::read(&path).unwrap();
+        let footer = data.split_off(data.len() - FOOTER_LEN);
+        assert_eq!(footer[..8], [0; 8]);
+        data.extend_from_slice(&footer[8..24]);
+        data.extend_from_slice(&MAGIC_V1);
+        let old_path = dir.path().join("old.sst");
+        std::fs::write(&old_path, &data).unwrap();
+
+        for path in [path, old_path] {
+            let table = SsTable::open(&path).unwrap();
+            assert!(!table.has_filter());
+            assert!(table.may_contain(bloom::hash(b"anything")));
+            assert_eq!(collect(table.range(None, None)), entries);
+            assert_eq!(table.get(b"key00001").unwrap(), Some(entries[1].1.clone()));
         }
     }
 
@@ -526,7 +630,7 @@ mod tests {
         build(&path, &sample());
         let len = std::fs::metadata(&path).unwrap().len();
 
-        for cut in [1, FOOTER_LEN as u64, len / 2, len - 1, len] {
+        for cut in [1, 8, FOOTER_LEN as u64, len / 2, len - 24, len - 1, len] {
             let truncated = dir.path().join("truncated.sst");
             std::fs::copy(&path, &truncated).unwrap();
             OpenOptions::new()
@@ -541,10 +645,19 @@ mod tests {
             );
         }
 
-        let mut data = std::fs::read(&path).unwrap();
-        let n = data.len();
-        data[n - FOOTER_LEN - 1] ^= 0xFF; // inside the index's CRC
-        std::fs::write(&path, &data).unwrap();
-        assert!(matches!(SsTable::open(&path), Err(Error::Corruption(_))));
+        let data = std::fs::read(&path).unwrap();
+        let index_len = u64::from_le_bytes(data[data.len() - 16..][..8].try_into().unwrap());
+        let index_end = data.len() - FOOTER_LEN;
+        let filter_end = index_end - index_len as usize;
+        // In the index's CRC, the filter's CRC, and the filter's bits.
+        for damaged in [index_end - 1, filter_end - 1, filter_end - 100] {
+            let mut data = data.clone();
+            data[damaged] ^= 0xFF;
+            std::fs::write(&path, &data).unwrap();
+            assert!(
+                matches!(SsTable::open(&path), Err(Error::Corruption(_))),
+                "byte {damaged}"
+            );
+        }
     }
 }

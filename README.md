@@ -37,6 +37,7 @@ println!("{:?}", db.stats()); // counters: SSTables checked, blocks read, bytes 
                     └─ memtable over threshold? ──► flush to NNNNNN.sst, start the next log
 
  get        ──► MemTable ──► newest .sst ──► … ──► oldest .sst     (first hit wins, tombstones included)
+                             each skipped if its bloom filter rules the key out
  scan       ──► k-way merge of MemTable + every .sst, newest source wins per key, tombstones dropped
 
  flush      ──► compaction due? ──► merge several .sst into one, dropping dead data
@@ -49,6 +50,27 @@ Writes go to the log and then the memtable. Before a write, if the memtable hold
 as an immutable SSTable and a fresh log and memtable take over. Flushing before the write, not
 after, means that when a flush or compaction fails, the write that hit the error was not
 applied. (If the log's own write or fsync fails, the write may still turn up after a reopen.)
+
+### Bloom filters
+
+Every SSTable has a bloom filter, kept in memory while the table is open. For any key it
+answers "definitely not here" or "maybe", so `get` skips most tables that don't have the key
+without reading them. A key that is in the table, tombstones included, always gets a "maybe".
+
+`Options::bloom_bits_per_key` sets the size. The default is 10 bits, 1.25 MB per million keys.
+Measured on 1M keys in 4 SSTables:
+
+| Bits per key | Wrong "maybe"s | Blocks read per miss | Miss p50 | Miss p99 |
+|---:|---:|---:|---:|---:|
+| 0 (no filters) | n/a | 4.00 | 36 µs | 54 µs |
+| 5 | 9.2% | 0.37 | 0.17 µs | 18 µs |
+| 10 | 0.82% | 0.033 | 0.17 µs | 9.4 µs |
+| 15 | 0.07% | 0.003 | 0.17 µs | 0.3 µs |
+| 20 | 0.005% | 0.0002 | 0.17 µs | 0.3 µs |
+
+Filters don't help `scan`, since they only know about exact keys. A changed setting applies to
+SSTables written from then on; existing ones keep their filter, or lack of one, until they are
+compacted.
 
 ### Compaction
 
@@ -78,6 +100,7 @@ and any concurrent reads wait for it: up to the time it takes to rewrite the who
 | `src/sstable.rs` | SSTable writer and reader: data blocks, block index, footer |
 | `src/compaction.rs` | Picks which SSTables to merge, and merges them |
 | `src/manifest.rs` | The list of live SSTables, replaced atomically |
+| `src/bloom.rs` | Bloom filters and the hash behind them |
 | `src/merge.rs` | K-way merge of sorted sources for scans and compaction, newest source wins |
 | `src/crc32.rs` | CRC-32 checksum for log records, SSTable blocks and the manifest |
 | `src/main.rs` | Interactive shell |
@@ -142,21 +165,29 @@ everything after it is truncated, because it can only come from a write cut off 
 ### SSTable format
 
 ```text
-| data block 0 | data block 1 | ... | index block | footer |
+| data block 0 | data block 1 | ... | filter block | index block | footer |
 
-data block  = | entry ... | crc32: u32 |
-entry       = | kind: u8 | key_len: u32 | value_len: u32 | key | value |
-index block = | index entry ... | crc32: u32 |
-index entry = | last_key_len: u32 | last_key | block_offset: u64 | block_len: u32 |
-footer      = | index_offset: u64 | index_len: u64 | magic: "BSTABLE1" |
+data block   = | entry ... | crc32: u32 |
+entry        = | kind: u8 | key_len: u32 | value_len: u32 | key | value |
+filter block = | bits ... | probes: u8 | crc32: u32 |
+index block  = | index entry ... | crc32: u32 |
+index entry  = | last_key_len: u32 | last_key | block_offset: u64 | block_len: u32 |
+footer       = | filter_len: u64 | index_offset: u64 | index_len: u64 | magic: "BSTABLE2" |
 ```
 
 Entries are in strictly increasing key order; `kind` is 1 for a value and 2 for a tombstone.
 A block is closed once its entries reach 4 KiB. Each CRC covers the bytes of its block before
-it, and `block_len`/`index_len` include the CRC. Opening a table checks the footer and index
-and keeps the index in memory; a point lookup binary-searches it for the first block whose
+it, and `block_len`/`index_len` include the CRC. Opening a table checks the footer, index
+and filter and keeps the last two in memory; a point lookup binary-searches it for the first block whose
 last key is `>=` the key, reads that one block, and verifies its checksum. Range scans read
 blocks lazily, one at a time. A checksum mismatch surfaces as `Error::Corruption`.
+
+The filter block is empty if filters are turned off. Bit *i* of the filter is bit *i* mod 8 of
+byte *i* / 8. A key sets one bit per probe, at positions computed from a 64-bit hash of the key
+(see `src/bloom.rs`). The hash is part of the format, and a test pins its output.
+
+SSTables from before filters end in "BSTABLE1" and have no filter block or `filter_len`. They
+are still read, and get a filter when compaction rewrites them.
 
 ## Benchmarks
 
@@ -192,7 +223,7 @@ times by default, and the median is reported.
 | Load 1M keys in random key order, `sync_writes` off | throughput, peak memory, write amplification, disk size vs. live data (space amplification), file count |
 | 500 writes with `sync_writes` on | throughput |
 | Open the loaded database | recovery time, peak memory |
-| Point reads, half hits and half misses | p50/p99 latency of each, SSTables checked and blocks read per get |
+| Point reads, half hits and half misses | p50/p99 latency of each, SSTables checked and blocks read per get, bloom filter false positives |
 | Range scans of about 100 keys | p50/p99 latency, blocks read per scan |
 | Overwrite: 1M writes to random existing keys | throughput, p99 and longest single write, write and space amplification, then read latency and SSTables per get |
 | Delete half the keys | throughput, space amplification |
@@ -203,7 +234,8 @@ they come out the same on any machine. Timings depend on the machine; each JSON 
 the CPU, memory, OS and rustc it ran with.
 
 The counters come from `Db::stats()`, which parts before it don't have: `run_all.sh` builds
-the harness without its `stats` feature for those, and their counters are `null`. Where
+the harness without its `stats` feature for those, and their counters are `null`. (Counters
+added since have features of their own.) Where
 compaction has got to when a workload ends depends on the number of keys, so SSTable counts
 and space amplification go up and down with `--keys` rather than following a smooth line. The crash
 check kills the process, not the machine, so it tests recovery logic rather than whether
@@ -219,7 +251,7 @@ or changing one bumps it.
 1. ~~**SSTables:** flush the memtable to immutable sorted files when it grows large, then truncate the WAL.~~ Done.
 2. ~~**Read path across levels:** check the memtable, then SSTables from newest to oldest.~~ Done.
 3. ~~**Compaction:** merge SSTables to drop overwritten values and tombstones, with a MANIFEST to swap them atomically.~~ Done.
-4. **Bloom filters:** skip SSTables that can't contain a key (the block index already exists).
+4. ~~**Bloom filters:** skip SSTables that can't contain a key.~~ Done.
 5. **Iterators and snapshots:** streaming scans and consistent point-in-time reads (MVCC sequence numbers). Compaction can then move to a background thread.
 6. **Batches and transactions:** atomic multi-key writes.
 7. **Network server:** a simple TCP protocol so other processes can talk to boostdb.

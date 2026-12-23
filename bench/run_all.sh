@@ -58,8 +58,10 @@ for ref in "${refs[@]}"; do
 
     # Parts from before Db::stats() report null for the internal counters.
     features=(--no-default-features)
-    if grep -rq 'compaction_bytes_written' "$wt/src"; then
+    if grep -rq 'filter_false_positives' "$wt/src"; then
         features=()
+    elif grep -rq 'compaction_bytes_written' "$wt/src"; then
+        features+=(--features compaction)
     elif grep -rq 'pub fn stats(' "$wt/src"; then
         features+=(--features stats)
     fi
