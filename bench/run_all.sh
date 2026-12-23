@@ -57,8 +57,12 @@ for ref in "${refs[@]}"; do
     if [ -f "$here/Cargo.lock" ]; then cp "$here/Cargo.lock" "$wt/bench/"; fi
 
     # Parts from before Db::stats() report null for the internal counters.
-    features=()
-    if ! grep -rq 'pub fn stats(' "$wt/src"; then features=(--no-default-features); fi
+    features=(--no-default-features)
+    if grep -rq 'compaction_bytes_written' "$wt/src"; then
+        features=()
+    elif grep -rq 'pub fn stats(' "$wt/src"; then
+        features+=(--features stats)
+    fi
 
     target="$here/target/run_all/$name"
     CARGO_TARGET_DIR="$target" cargo build --release --quiet \

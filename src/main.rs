@@ -11,6 +11,7 @@ const HELP: &str = "commands:
   get <key>             print a value
   del <key>             delete a key
   scan [start] [end]    list keys in [start, end)
+  compact               merge all SSTables, dropping dead data
   help                  show this message
   exit                  quit";
 
@@ -84,6 +85,10 @@ fn run(db: &Db, line: &str) -> boostdb::Result<bool> {
                 );
             }
             println!("({} entries)", entries.len());
+        }
+        "compact" => {
+            db.compact()?;
+            println!("OK");
         }
         "help" => println!("{HELP}"),
         "exit" | "quit" => return Ok(false),

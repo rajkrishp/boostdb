@@ -1,17 +1,20 @@
-//! The public `Db` handle: write path, read path, flushing and recovery.
+//! The public `Db` handle: write path, read path, flushing, compaction and recovery.
 //!
-//! A data directory holds numbered files: `NNNNNN.log` (write-ahead logs) and
-//! `NNNNNN.sst` (SSTables). Every memtable is backed by one log, and flushing it writes an
-//! SSTable with the same number as that log. So on open, any log numbered at or below the
-//! newest SSTable has already been flushed and is deleted rather than replayed, and the
-//! SSTables' numbers give their age.
+//! A data directory holds numbered files, `NNNNNN.log` (write-ahead logs) and `NNNNNN.sst`
+//! (SSTables), and a `MANIFEST` naming the live ones. Every memtable is backed by one log.
+//! Flushes and compactions write their new files first, then replace the manifest, then
+//! delete the files that made obsolete. A crash before the replacement leaves new files
+//! that aren't listed, and a crash after it leaves old ones; either way, open deletes them.
 
 use std::fs::{self, File};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::Entry;
+use crate::compaction;
 use crate::error::{Error, Result};
+use crate::manifest::{Manifest, TableMeta};
 use crate::memtable::MemTable;
 use crate::merge::MergeIter;
 use crate::sstable::{self, SsTable};
@@ -31,9 +34,11 @@ pub struct Options {
     /// (Flushes to SSTables are always fsynced.)
     pub sync_writes: bool,
     /// Flush the memtable to an SSTable once its keys and values exceed this many bytes.
-    /// The flush happens at the start of the next write, so an `Err` from a write always
-    /// means that write was not applied.
+    /// The flush, and any compaction it leads to, happens at the start of the next write, so
+    /// if either fails, that write returns `Err` without having been applied.
     pub memtable_flush_threshold: usize,
+    /// Merge SSTables as they accumulate. With `false`, only [`Db::compact`] merges them.
+    pub auto_compaction: bool,
 }
 
 impl Default for Options {
@@ -41,6 +46,7 @@ impl Default for Options {
         Options {
             sync_writes: true,
             memtable_flush_threshold: 4 * 1024 * 1024,
+            auto_compaction: true,
         }
     }
 }
@@ -51,7 +57,7 @@ impl Default for Options {
 pub struct Stats {
     /// SSTables that `get` looked in, newest first, until one held the key.
     pub sstables_checked: u64,
-    /// SSTable data blocks read from disk by `get` and `scan`.
+    /// SSTable data blocks read from disk by `get` and `scan` (not by compaction).
     pub blocks_read: u64,
     /// Bytes appended to write-ahead logs.
     pub wal_bytes_written: u64,
@@ -59,6 +65,10 @@ pub struct Stats {
     pub sstable_bytes_written: u64,
     /// Memtable flushes.
     pub flushes: u64,
+    /// Bytes of SSTables written by compactions.
+    pub compaction_bytes_written: u64,
+    /// Compactions: merges of several SSTables into one.
+    pub compactions: u64,
 }
 
 /// A key-value database stored in a directory. Safe to share across threads.
@@ -74,11 +84,29 @@ struct Inner {
     wal: Wal,
     /// The number of `wal`'s file, and of the SSTable its memtable will be flushed to.
     wal_number: u64,
+    /// The oldest log holding part of the memtable. It is `wal_number` unless a crash left an
+    /// earlier log beside the current one.
+    oldest_log: u64,
+    /// The number the next new log or merged SSTable gets.
+    next_number: u64,
     memtable: MemTable,
     /// Newest first.
-    sstables: Vec<SsTable>,
-    /// Every counter but `blocks_read`, which each SSTable keeps for itself.
+    tables: Vec<Table>,
+    /// `blocks_read` here covers only tables that compaction has since removed; each live
+    /// table keeps its own count.
     stats: Stats,
+}
+
+impl Inner {
+    fn table_metas(&self) -> Vec<TableMeta> {
+        self.tables.iter().map(|t| t.meta).collect()
+    }
+}
+
+/// A live SSTable and its entry in the manifest.
+struct Table {
+    meta: TableMeta,
+    sst: SsTable,
 }
 
 impl Db {
@@ -96,44 +124,53 @@ impl Db {
             fs::TryLockError::Error(e) => Error::Io(e),
         })?;
 
+        let existing = Manifest::read(&path)?;
         let legacy_wal = path.join(LEGACY_WAL_FILE);
-        if legacy_wal.exists() {
+        if existing.is_none() && legacy_wal.exists() {
             fs::rename(&legacy_wal, path.join(file_name(1, Kind::Log)))?;
         }
 
-        let mut logs = Vec::new();
-        let mut tables = Vec::new();
+        let mut files = Vec::new();
         for entry in fs::read_dir(&path)? {
-            let entry = entry?;
-            match entry.file_name().to_str().and_then(parse_file_name) {
-                Some((n, Kind::Log)) => logs.push(n),
-                Some((n, Kind::Table)) => tables.push(n),
-                // Left by a crash partway through a flush; the log still has its data.
-                Some((_, Kind::TempTable)) => fs::remove_file(entry.path())?,
-                None => {}
-            }
+            files.extend(entry?.file_name().to_str().and_then(parse_file_name));
         }
-        logs.sort_unstable();
-        tables.sort_unstable_by(|a, b| b.cmp(a));
-        let flushed = tables.first().copied().unwrap_or(0);
-        // Open the SSTables before deleting any log they make obsolete.
-        let sstables = tables
-            .iter()
-            .map(|&n| SsTable::open(&path.join(file_name(n, Kind::Table))))
-            .collect::<Result<_>>()?;
+        files.sort_unstable_by_key(|&(n, _)| n);
+        let numbers = |kind| files.iter().filter(move |f| f.1 == kind).map(|f| f.0);
 
-        // Normally at most one log is newer than every SSTable: a flush creates the next
-        // log only after its SSTable is durable. Replay any others in order, just in case.
+        let manifest = match &existing {
+            Some(manifest) => manifest.clone(),
+            None => adopt(&path, numbers(Kind::Table), numbers(Kind::Log))?,
+        };
+        let listed = |kind, n| match kind {
+            Kind::Log => n >= manifest.log_number,
+            Kind::Table => manifest.tables.iter().any(|t| t.number == n),
+            Kind::TempTable => false,
+        };
+
+        // Everything the manifest lists must be there and readable before anything is deleted.
+        let missing = |kind, n| {
+            let file = path.join(file_name(n, kind));
+            Error::Corruption(format!("{}: listed but missing", file.display()))
+        };
+        let mut tables = Vec::new();
+        for &meta in &manifest.tables {
+            if !files.contains(&(meta.number, Kind::Table)) {
+                return Err(missing(Kind::Table, meta.number));
+            }
+            let sst = SsTable::open(&path.join(file_name(meta.number, Kind::Table)))?;
+            tables.push(Table { meta, sst });
+        }
+        if existing.is_some() && !files.contains(&(manifest.log_number, Kind::Log)) {
+            return Err(missing(Kind::Log, manifest.log_number));
+        }
+
+        // A crash during a flush can leave the next log, still empty, beside the current one.
+        // Replay them all in order and carry on with the last.
         let mut memtable = MemTable::new();
         let mut current = None;
-        for n in logs {
-            let log_path = path.join(file_name(n, Kind::Log));
-            if n <= flushed {
-                // Left by a crash between writing the SSTable and deleting the log.
-                fs::remove_file(log_path)?;
-                continue;
-            }
-            let (wal, records) = Wal::open(&log_path, options.sync_writes)?;
+        for n in numbers(Kind::Log).filter(|&n| listed(Kind::Log, n)) {
+            let (wal, records) =
+                Wal::open(&path.join(file_name(n, Kind::Log)), options.sync_writes)?;
             for record in records {
                 match record {
                     Record::Put { key, value } => memtable.put(key, value),
@@ -145,21 +182,32 @@ impl Db {
         let (wal, wal_number) = match current {
             Some(current) => current,
             None => {
-                let n = flushed + 1;
+                let n = manifest.log_number;
                 let (wal, _) = Wal::open(&path.join(file_name(n, Kind::Log)), options.sync_writes)?;
                 (wal, n)
             }
         };
         sync_dir(&path)?;
+        if existing.is_none() {
+            manifest.write(&path)?;
+        }
 
+        // Left by a crash partway through a flush or a compaction.
+        for &(n, kind) in files.iter().filter(|&&(n, kind)| !listed(kind, n)) {
+            fs::remove_file(path.join(file_name(n, kind)))?;
+        }
+
+        let newest_table = manifest.tables.iter().map(|t| t.number).max();
         Ok(Db {
             path,
             options,
             inner: Mutex::new(Inner {
                 wal,
                 wal_number,
+                oldest_log: manifest.log_number,
+                next_number: wal_number.max(newest_table.unwrap_or(0)) + 1,
                 memtable,
-                sstables,
+                tables,
                 stats: Stats::default(),
             }),
             _lock: lock,
@@ -202,9 +250,9 @@ impl Db {
             return Ok(value.map(<[u8]>::to_vec));
         }
         let inner = &mut *guard;
-        for table in &inner.sstables {
+        for table in &inner.tables {
             inner.stats.sstables_checked += 1;
-            if let Some(value) = table.get(key)? {
+            if let Some(value) = table.sst.get(key)? {
                 return Ok(value);
             }
         }
@@ -220,15 +268,15 @@ impl Db {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let inner = self.lock();
         let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>> + '_>> =
-            Vec::with_capacity(1 + inner.sstables.len());
+            Vec::with_capacity(1 + inner.tables.len());
         sources.push(Box::new(
             inner
                 .memtable
                 .range(start, end)
                 .map(|(k, v)| Ok((k.to_vec(), v.map(<[u8]>::to_vec)))),
         ));
-        for table in &inner.sstables {
-            sources.push(Box::new(table.range(start, end)));
+        for table in &inner.tables {
+            sources.push(Box::new(table.sst.range(start, end)));
         }
         MergeIter::new(sources)
             .filter_map(|entry| match entry {
@@ -239,77 +287,187 @@ impl Db {
             .collect()
     }
 
+    /// Flushes the memtable and merges every SSTable into one, dropping all overwritten
+    /// values and tombstones. Compaction also happens on its own as SSTables accumulate;
+    /// this is for reclaiming space right away, and rewrites the whole database.
+    pub fn compact(&self) -> Result<()> {
+        let mut inner = self.lock();
+        if inner.memtable.range(None, None).next().is_some() {
+            self.flush(&mut inner)?;
+        }
+        if inner.tables.is_empty() {
+            return Ok(());
+        }
+        let all = 0..inner.tables.len();
+        self.merge_tables(&mut inner, all)
+    }
+
     /// Counters of the work done since the database was opened.
     pub fn stats(&self) -> Stats {
         let inner = self.lock();
         Stats {
-            blocks_read: inner.sstables.iter().map(SsTable::blocks_read).sum(),
+            blocks_read: inner.stats.blocks_read + blocks_read(&inner.tables),
             ..inner.stats
         }
     }
 
-    /// Flushes the memtable if it has outgrown the threshold.
+    /// Flushes the memtable if it has outgrown the threshold, then runs any compactions that
+    /// have become due.
     fn make_room(&self, inner: &mut Inner) -> Result<()> {
         if inner.memtable.approximate_size() <= self.options.memtable_flush_threshold {
             return Ok(());
         }
-        // A failed flush may have left an SSTable on disk that makes the log obsolete.
-        if inner.wal.is_poisoned() {
-            return Err(Error::WalPoisoned);
+        self.flush(inner)?;
+        while self.options.auto_compaction
+            && let Some(range) = compaction::pick(&inner.table_metas())
+        {
+            self.merge_tables(inner, range)?;
         }
-        self.flush(inner)
+        Ok(())
     }
 
     /// Writes the memtable to an SSTable, then switches to a fresh log and memtable.
     fn flush(&self, inner: &mut Inner) -> Result<()> {
         let number = inner.wal_number;
-        let table_path = self.path.join(file_name(number, Kind::Table));
-        let temp_path = self.path.join(file_name(number, Kind::TempTable));
-        let written = match sstable::write(&temp_path, inner.memtable.range(None, None)) {
-            Ok(written) => written,
-            Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                return Err(e);
-            }
+        let table_path = self.file_path(number, Kind::Table);
+        let written = sstable::write(&table_path, inner.memtable.range(None, None))?;
+        let table = Table {
+            meta: TableMeta {
+                number,
+                tier: 0,
+                entries: written.entries,
+            },
+            sst: SsTable::open(&table_path)?,
         };
+        let new_number = inner.next_number;
+        let (wal, _) = Wal::open(
+            &self.file_path(new_number, Kind::Log),
+            self.options.sync_writes,
+        )?;
 
-        // Once the rename may have happened, a reopen would treat the current log as
-        // flushed, so writes appended to it from now on could be lost. If installing fails,
-        // stop accepting writes; reopening recovers from whichever file survived.
-        let (table, wal) = self
-            .install(number, &temp_path, &table_path)
-            .inspect_err(|_| inner.wal.poison())?;
+        let mut metas = inner.table_metas();
+        metas.insert(0, table.meta);
+        self.commit(inner, new_number, metas)?;
 
-        inner.sstables.insert(0, table);
+        inner.next_number += 1;
+        inner.tables.insert(0, table);
         inner.wal = wal;
-        inner.wal_number = number + 1;
+        inner.wal_number = new_number;
+        let flushed_logs = std::mem::replace(&mut inner.oldest_log, new_number)..=number;
         inner.memtable = MemTable::new();
-        inner.stats.sstable_bytes_written += written;
+        inner.stats.sstable_bytes_written += written.bytes;
         inner.stats.flushes += 1;
-        // If this fails, the next open deletes it instead.
-        let _ = fs::remove_file(self.path.join(file_name(number, Kind::Log)));
+        for log in flushed_logs {
+            // If this fails, the next open deletes it instead.
+            let _ = fs::remove_file(self.file_path(log, Kind::Log));
+        }
         Ok(())
     }
 
-    /// Moves a finished SSTable into place and creates the log that follows it.
-    fn install(&self, number: u64, temp_path: &Path, table_path: &Path) -> Result<(SsTable, Wal)> {
-        fs::rename(temp_path, table_path)?;
-        sync_dir(&self.path)?;
-        let table = SsTable::open(table_path)?;
-        let (wal, _) = Wal::open(
-            &self.path.join(file_name(number + 1, Kind::Log)),
-            self.options.sync_writes,
+    /// Merges the tables at `range` into one that takes their place.
+    fn merge_tables(&self, inner: &mut Inner, range: Range<usize>) -> Result<()> {
+        // A failed commit leaves it unknown which files the manifest lists.
+        if inner.wal.is_poisoned() {
+            return Err(Error::WalPoisoned);
+        }
+        let inputs = &inner.tables[range.clone()];
+        // Taken before the merge reads them, so that only `get` and `scan` are counted.
+        let inputs_blocks_read = blocks_read(inputs);
+        let number = inner.next_number;
+        let path = self.file_path(number, Kind::Table);
+        let written = compaction::merge(
+            inputs.iter().map(|t| &t.sst),
+            &path,
+            range.end == inner.tables.len(),
         )?;
+        let merged = if written.entries > 0 {
+            Some(Table {
+                meta: TableMeta {
+                    number,
+                    tier: inputs.iter().map(|t| t.meta.tier).max().unwrap_or(0) + 1,
+                    entries: written.entries,
+                },
+                sst: SsTable::open(&path)?,
+            })
+        } else {
+            let _ = fs::remove_file(&path); // everything in it was deleted
+            None
+        };
+
+        let mut metas = inner.table_metas();
+        metas.splice(range.clone(), merged.iter().map(|t| t.meta));
+        self.commit(inner, inner.oldest_log, metas)?;
+
+        inner.next_number += 1;
+        inner.stats.blocks_read += inputs_blocks_read;
+        inner.stats.compaction_bytes_written += written.bytes;
+        inner.stats.compactions += 1;
+        let replaced: Vec<Table> = inner.tables.splice(range, merged).collect();
+        for Table { meta, sst } in replaced {
+            drop(sst); // Windows can't delete an open file
+            // If this fails, the next open deletes it instead.
+            let _ = fs::remove_file(self.file_path(meta.number, Kind::Table));
+        }
+        Ok(())
+    }
+
+    /// Makes a flush or compaction take effect by replacing the manifest. The new files it
+    /// lists must be written, but this makes their directory entries durable.
+    fn commit(&self, inner: &mut Inner, log_number: u64, tables: Vec<TableMeta>) -> Result<()> {
+        if inner.wal.is_poisoned() {
+            return Err(Error::WalPoisoned);
+        }
         sync_dir(&self.path)?;
-        Ok((table, wal))
+        // If this fails, a reopen may see either manifest, and may treat the current log as
+        // flushed. Stop accepting writes, which could otherwise be lost; reopening recovers.
+        Manifest { log_number, tables }
+            .write(&self.path)
+            .inspect_err(|_| inner.wal.poison())
+    }
+
+    fn file_path(&self, number: u64, kind: Kind) -> PathBuf {
+        self.path.join(file_name(number, kind))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // A panic while holding the lock can't leave Inner half-updated in a way that
-        // matters: the WAL poisons itself on failed writes, the memtable is updated last,
-        // and a flush swaps in its new state only after everything on disk is in place.
+        // matters: the WAL poisons itself on failed writes, the memtable is updated last, and
+        // flushes and compactions swap in their new state only after the manifest has it.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// A manifest for a directory from before manifests, when each flushed memtable's SSTable
+/// had its log's number: a higher number was newer, and logs up to the newest table's had
+/// been flushed. Also covers a new, empty directory. Numbers must be in increasing order.
+fn adopt(
+    path: &Path,
+    tables: impl DoubleEndedIterator<Item = u64>,
+    mut logs: impl Iterator<Item = u64>,
+) -> Result<Manifest> {
+    let mut metas = Vec::new();
+    for number in tables.rev() {
+        let table = SsTable::open(&path.join(file_name(number, Kind::Table)))?;
+        let mut entries = 0;
+        for entry in table.range(None, None) {
+            entry?;
+            entries += 1;
+        }
+        metas.push(TableMeta {
+            number,
+            tier: 0,
+            entries,
+        });
+    }
+    let flushed = metas.first().map_or(0, |t| t.number);
+    Ok(Manifest {
+        log_number: logs.find(|&n| n > flushed).unwrap_or(flushed + 1),
+        tables: metas,
+    })
+}
+
+fn blocks_read(tables: &[Table]) -> u64 {
+    tables.iter().map(|t| t.sst.blocks_read()).sum()
 }
 
 fn check_key(key: &[u8]) -> Result<()> {
@@ -323,7 +481,7 @@ fn check_key(key: &[u8]) -> Result<()> {
 enum Kind {
     Log,
     Table,
-    /// An SSTable still being written.
+    /// An unfinished SSTable, from before manifests made a temporary name unnecessary.
     TempTable,
 }
 
@@ -353,7 +511,7 @@ fn parse_file_name(name: &str) -> Option<(u64, Kind)> {
 }
 
 /// Makes renames, creations and deletions of files in `dir` durable.
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     // Windows can't open a directory as a file, and NTFS journals metadata anyway.

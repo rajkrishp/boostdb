@@ -205,6 +205,16 @@ fn measure(cfg: &Config, work: &Path) -> Vec<(String, Value)> {
         "write_amp_overwrite",
         write_amp(&overwrites, n * entry_bytes),
     );
+    m.put("put_p50_us", micros(&overwrites, "put_p50_ns"));
+    m.put("put_p99_us", micros(&overwrites, "put_p99_ns"));
+    m.put(
+        "put_max_ms",
+        median(&overwrites, "put_max_ns").map(|ns| ns / 1e6),
+    );
+    m.put(
+        "compactions_overwrite",
+        median(&overwrites, "stats.compactions"),
+    );
     let (disk, files) = sys::dir_usage(&scratch).unwrap();
     m.put("disk_bytes_after_overwrite", disk);
     m.put("space_amp_after_overwrite", disk as f64 / live as f64);
@@ -414,13 +424,14 @@ fn ops_per_sec(ops: u64, runs: &[Report]) -> Option<f64> {
     median_of(per_run)
 }
 
-/// Bytes the database wrote (logs plus SSTables) per byte of keys and values written.
+/// Bytes the database wrote (logs, flushes and compactions) per byte of keys and values written.
 fn write_amp(runs: &[Report], user_bytes: u64) -> Option<f64> {
     let per_run = runs
         .iter()
         .map(|r| {
-            let written =
-                r.get("stats.wal_bytes_written")? + r.get("stats.sstable_bytes_written")?;
+            let written = r.get("stats.wal_bytes_written")?
+                + r.get("stats.sstable_bytes_written")?
+                + r.get("stats.compaction_bytes_written")?;
             Some(written / user_bytes as f64)
         })
         .collect::<Option<Vec<_>>>()?;
