@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [features]
-default = ["bloom"]
+default = ["background"]
 # Read internal counters through `Db::stats()`, which older parts don't have.
 # run_all.sh builds with `--no-default-features` for those, and the counters come out null.
 stats = []
@@ -18,6 +18,8 @@ stats = []
 compaction = ["stats"]
 # And the bloom filter counters after those.
 bloom = ["compaction"]
+# Background flushes and compactions, streaming iterators, and the counter that came with them.
+background = ["bloom"]
 
 [dependencies]
 boostdb = { path = ".." }

@@ -4,11 +4,13 @@ use std::path::Path;
 
 use boostdb::{Db, Error, Options};
 
+/// Without background threads, so that what is on disk after each write is certain.
 fn options(memtable_flush_threshold: usize, auto_compaction: bool) -> Options {
     Options {
         sync_writes: false,
         memtable_flush_threshold,
         auto_compaction,
+        background_compaction: false,
         ..Options::default()
     }
 }

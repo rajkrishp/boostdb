@@ -22,10 +22,12 @@
 //! Tables from before there were filters have neither it nor `filter_len`, and end in
 //! `MAGIC_V1`.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::Entry;
 use crate::bloom::{self, Filter};
@@ -166,13 +168,30 @@ impl Writer {
 
 /// An open SSTable. Its index and filter are held in memory; data blocks are read on demand.
 pub struct SsTable {
-    path: PathBuf,
     file: File,
+    /// After `file`, so that it is dropped, and the path deleted, once the file is closed:
+    /// Windows can't delete an open one.
+    path: DeletablePath,
     index: Vec<BlockHandle>,
     /// `None` for tables written before there were filters, or with filters turned off.
     filter: Option<Filter>,
-    /// Data blocks read since the table was opened, for `Db::stats`.
-    blocks_read: AtomicU64,
+    /// Counts data blocks read, for `Db::stats`. Shared by all of a database's tables.
+    blocks_read: Arc<AtomicU64>,
+}
+
+/// Deletes the file at `path` when dropped, if asked to.
+struct DeletablePath {
+    path: PathBuf,
+    obsolete: AtomicBool,
+}
+
+impl Drop for DeletablePath {
+    fn drop(&mut self) {
+        if *self.obsolete.get_mut() {
+            // If this fails, the next open deletes it instead.
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct BlockHandle {
@@ -182,7 +201,7 @@ struct BlockHandle {
 }
 
 impl SsTable {
-    pub fn open(path: &Path) -> Result<SsTable> {
+    pub fn open(path: &Path, blocks_read: Arc<AtomicU64>) -> Result<SsTable> {
         let corrupt = |what: &str| Error::Corruption(format!("{}: {what}", path.display()));
         let file = File::open(path)?;
         let file_len = file.metadata()?.len();
@@ -229,17 +248,20 @@ impl SsTable {
         };
 
         Ok(SsTable {
-            path: path.to_path_buf(),
             file,
+            path: DeletablePath {
+                path: path.to_path_buf(),
+                obsolete: AtomicBool::new(false),
+            },
             index,
             filter,
-            blocks_read: AtomicU64::new(0),
+            blocks_read,
         })
     }
 
-    /// Data blocks read from disk since the table was opened.
-    pub fn blocks_read(&self) -> u64 {
-        self.blocks_read.load(Ordering::Relaxed)
+    /// Deletes the file once nothing uses the table any more.
+    pub fn delete_when_unused(&self) {
+        self.path.obsolete.store(true, Ordering::Relaxed);
     }
 
     pub fn has_filter(&self) -> bool {
@@ -258,6 +280,7 @@ impl SsTable {
         if i == self.index.len() {
             return Ok(None);
         }
+        self.blocks_read.fetch_add(1, Ordering::Relaxed);
         let mut entries = self.read_block(i)?;
         Ok(entries
             .binary_search_by(|(k, _)| k.as_slice().cmp(key))
@@ -265,16 +288,11 @@ impl SsTable {
             .map(|i| entries.swap_remove(i).1))
     }
 
-    /// Entries (including tombstones) with keys in `[start, end)`, in key order.
-    /// A missing bound is unbounded. Blocks are read lazily as the iterator advances.
-    pub fn range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Iter<'_> {
+    /// Every entry, for compaction. Blocks this reads aren't counted.
+    pub fn iter(&self) -> Iter<&SsTable> {
         Iter {
-            table: self,
-            next_block: start.map_or(0, |s| self.block_for(s)),
-            entries: Vec::new().into_iter(),
-            start: start.map(<[u8]>::to_vec),
-            end: end.map(<[u8]>::to_vec),
-            done: false,
+            counted: false,
+            ..Iter::new(self, None, None)
         }
     }
 
@@ -286,7 +304,6 @@ impl SsTable {
     fn read_block(&self, i: usize) -> Result<Vec<Entry>> {
         let handle = &self.index[i];
         let mut buf = vec![0; handle.len as usize];
-        self.blocks_read.fetch_add(1, Ordering::Relaxed);
         read_exact_at(&self.file, &mut buf, handle.offset)?;
         verify_crc(&buf)
             .and_then(decode_block)
@@ -295,25 +312,43 @@ impl SsTable {
             .ok_or_else(|| {
                 Error::Corruption(format!(
                     "{}: data block at offset {} is corrupt",
-                    self.path.display(),
+                    self.path.path.display(),
                     handle.offset
                 ))
             })
     }
 }
 
-/// Iterator returned by [`SsTable::range`].
-pub struct Iter<'a> {
-    table: &'a SsTable,
+/// Iterates over a table that it borrows or, given an `Arc`, shares.
+pub struct Iter<T> {
+    table: T,
     next_block: usize,
     entries: std::vec::IntoIter<Entry>,
     /// Cleared once passed: only the first block read can hold keys below it.
     start: Option<Vec<u8>>,
     end: Option<Vec<u8>>,
+    /// Whether to add to the count of blocks read.
+    counted: bool,
     done: bool,
 }
 
-impl Iterator for Iter<'_> {
+impl<T: Deref<Target = SsTable>> Iter<T> {
+    /// Entries (including tombstones) with keys in `[start, end)`, in key order.
+    /// A missing bound is unbounded. Blocks are read lazily as the iterator advances.
+    pub fn new(table: T, start: Option<&[u8]>, end: Option<&[u8]>) -> Iter<T> {
+        Iter {
+            next_block: start.map_or(0, |s| table.block_for(s)),
+            table,
+            entries: Vec::new().into_iter(),
+            start: start.map(<[u8]>::to_vec),
+            end: end.map(<[u8]>::to_vec),
+            counted: true,
+            done: false,
+        }
+    }
+}
+
+impl<T: Deref<Target = SsTable>> Iterator for Iter<T> {
     type Item = Result<Entry>;
 
     fn next(&mut self) -> Option<Result<Entry>> {
@@ -332,6 +367,9 @@ impl Iterator for Iter<'_> {
             }
             if self.next_block == self.table.index.len() {
                 break;
+            }
+            if self.counted {
+                self.table.blocks_read.fetch_add(1, Ordering::Relaxed);
             }
             match self.table.read_block(self.next_block) {
                 Ok(entries) => {
@@ -469,10 +507,10 @@ mod tests {
             Filter::new(entries.len() as u64, 10),
         )
         .unwrap();
-        SsTable::open(path).unwrap()
+        SsTable::open(path, Arc::default()).unwrap()
     }
 
-    fn collect(iter: Iter<'_>) -> Vec<Entry> {
+    fn collect(iter: Iter<&SsTable>) -> Vec<Entry> {
         iter.collect::<Result<_>>().unwrap()
     }
 
@@ -537,10 +575,10 @@ mod tests {
         std::fs::write(&old_path, &data).unwrap();
 
         for path in [path, old_path] {
-            let table = SsTable::open(&path).unwrap();
+            let table = SsTable::open(&path, Arc::default()).unwrap();
             assert!(!table.has_filter());
             assert!(table.may_contain(bloom::hash(b"anything")));
-            assert_eq!(collect(table.range(None, None)), entries);
+            assert_eq!(collect(table.iter()), entries);
             assert_eq!(table.get(b"key00001").unwrap(), Some(entries[1].1.clone()));
         }
     }
@@ -551,7 +589,7 @@ mod tests {
         let entries = sample();
         let table = build(&dir.path().join("t.sst"), &entries);
 
-        assert_eq!(collect(table.range(None, None)), entries);
+        assert_eq!(collect(table.iter()), entries);
         type Bound<'a> = Option<&'a [u8]>;
         let bounds: [(Bound, Bound); 6] = [
             (Some(b"key00500"), Some(b"key01500")),
@@ -569,7 +607,7 @@ mod tests {
                 .cloned()
                 .collect();
             assert_eq!(
-                collect(table.range(start, end)),
+                collect(Iter::new(&table, start, end)),
                 expected,
                 "{start:?}..{end:?}"
             );
@@ -581,7 +619,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let table = build(&dir.path().join("t.sst"), &[]);
         assert_eq!(table.get(b"a").unwrap(), None);
-        assert!(collect(table.range(None, None)).is_empty());
+        assert!(collect(table.iter()).is_empty());
     }
 
     #[test]
@@ -595,7 +633,7 @@ mod tests {
         let table = build(&dir.path().join("t.sst"), &entries);
         assert_eq!(table.get(b"a").unwrap(), Some(entries[0].1.clone()));
         assert_eq!(table.get(b"b").unwrap(), Some(None));
-        assert_eq!(collect(table.range(None, None)), entries);
+        assert_eq!(collect(table.iter()), entries);
     }
 
     #[test]
@@ -609,13 +647,13 @@ mod tests {
         data[10] ^= 0xFF; // inside the first data block
         std::fs::write(&path, &data).unwrap();
 
-        let table = SsTable::open(&path).unwrap();
+        let table = SsTable::open(&path, Arc::default()).unwrap();
         assert!(matches!(
             table.get(&entries[0].0),
             Err(Error::Corruption(_))
         ));
         assert!(matches!(
-            table.range(None, None).next(),
+            table.iter().next(),
             Some(Err(Error::Corruption(_)))
         ));
         // Blocks other than the damaged one are still readable.
@@ -640,7 +678,10 @@ mod tests {
                 .set_len(len - cut)
                 .unwrap();
             assert!(
-                matches!(SsTable::open(&truncated), Err(Error::Corruption(_))),
+                matches!(
+                    SsTable::open(&truncated, Arc::default()),
+                    Err(Error::Corruption(_))
+                ),
                 "cut {cut} bytes"
             );
         }
@@ -655,7 +696,10 @@ mod tests {
             data[damaged] ^= 0xFF;
             std::fs::write(&path, &data).unwrap();
             assert!(
-                matches!(SsTable::open(&path), Err(Error::Corruption(_))),
+                matches!(
+                    SsTable::open(&path, Arc::default()),
+                    Err(Error::Corruption(_))
+                ),
                 "byte {damaged}"
             );
         }

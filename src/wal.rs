@@ -12,7 +12,7 @@
 //! incomplete or fails its checksum; that point and everything after it is truncated,
 //! since it can only come from a write interrupted by a crash.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -143,14 +143,33 @@ impl Wal {
         Ok(buf.len())
     }
 
-    /// Refuses all further appends, for when the log may no longer be the source of truth.
-    pub fn poison(&mut self) {
-        self.poisoned = true;
+    /// Makes everything in the log durable, including what was there when it was opened.
+    pub fn sync(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::WalPoisoned);
+        }
+        let result = self.file.sync_data();
+        self.poisoned = result.is_err();
+        Ok(result?)
     }
+}
 
-    pub fn is_poisoned(&self) -> bool {
-        self.poisoned
+#[cfg(test)]
+impl Wal {
+    /// Makes the next append fail, as a full or broken disk would.
+    pub fn break_file(&mut self, path: &Path) {
+        self.file = File::open(path).unwrap(); // read-only
     }
+}
+
+/// Whether the log at `path` holds only intact records. Unlike [`Wal::open`], changes nothing.
+pub fn is_intact(path: &Path) -> Result<bool> {
+    let data = fs::read(path)?;
+    let mut rest = &data[..];
+    while let Some((_, len)) = read_record(rest) {
+        rest = &rest[len..];
+    }
+    Ok(rest.is_empty())
 }
 
 #[cfg(test)]
