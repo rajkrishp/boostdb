@@ -76,15 +76,17 @@ fn run(db: &Db, line: &str) -> boostdb::Result<bool> {
         "del" => println!("usage: del <key>"),
         "scan" => {
             let mut bounds = rest.split_whitespace().map(str::as_bytes);
-            let entries = db.scan(bounds.next(), bounds.next())?;
-            for (key, value) in &entries {
+            let mut count = 0;
+            for entry in db.iter(bounds.next(), bounds.next()) {
+                let (key, value) = entry?;
                 println!(
                     "{} = {}",
-                    String::from_utf8_lossy(key),
-                    String::from_utf8_lossy(value)
+                    String::from_utf8_lossy(&key),
+                    String::from_utf8_lossy(&value)
                 );
+                count += 1;
             }
-            println!("({} entries)", entries.len());
+            println!("({count} entries)");
         }
         "compact" => {
             db.compact()?;

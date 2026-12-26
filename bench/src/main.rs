@@ -1,7 +1,7 @@
 //! Benchmark harness for boostdb: produces the same scorecard for every tutorial part.
 //!
 //! It uses only the public API every part has (`Db::open_with`, `put`, `get`, `delete`,
-//! `scan`), plus `Db::stats()` behind the `stats` feature, so it compiles against old tags.
+//! `scan`), plus what later parts added behind features, so it compiles against old tags.
 //!
 //! ```text
 //! boostdb-bench [run] [--keys N] [--reps N] [--out FILE] ...   run every workload, print JSON

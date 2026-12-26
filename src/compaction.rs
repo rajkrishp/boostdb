@@ -15,6 +15,7 @@
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bloom::Filter;
 use crate::error::Result;
@@ -27,6 +28,10 @@ const TIER_WIDTH: usize = 4;
 /// Merge everything once the newer tables hold one entry for every this many in the oldest.
 /// Raising it wastes less space and rewrites more.
 const NEWER_SHARE: u64 = 4;
+/// Writes wait for compaction to catch up while there are this many freshly flushed tables.
+/// The ones being merged count until that is done, so there has to be room for those and for
+/// the ones that are flushed in the meantime.
+const MAX_TIER_0_TABLES: usize = 36;
 
 /// The tables to merge next, if any. `tables` is newest first.
 pub fn pick(tables: &[TableMeta]) -> Option<Range<usize>> {
@@ -47,30 +52,43 @@ pub fn pick(tables: &[TableMeta]) -> Option<Range<usize>> {
     None
 }
 
+/// Whether flushes have got too far ahead of compaction. If so, there is a merge to [`pick`]
+/// that changes it, so waiting for that always ends.
+pub fn is_behind(tables: &[TableMeta]) -> bool {
+    tables.iter().filter(|t| t.tier == 0).count() >= MAX_TIER_0_TABLES
+}
+
 /// Merges `tables`, newest first, into a new SSTable at `path`, keeping only the newest
 /// entry for each key. Pass `drop_tombstones` only if no older table exists: otherwise a
 /// tombstone may still be hiding a value in it. `filter` must be empty, with room for the
-/// keys of all `tables`.
+/// keys of all `tables`. Setting `cancel` makes it give up and return `None`. Unless it
+/// succeeds, it leaves no file behind.
 pub fn merge<'a>(
     tables: impl IntoIterator<Item = &'a SsTable>,
     path: &Path,
     drop_tombstones: bool,
     filter: Option<Filter>,
-) -> Result<Summary> {
-    let sources = tables.into_iter().map(|t| t.range(None, None)).collect();
+    cancel: &AtomicBool,
+) -> Result<Option<Summary>> {
+    let sources = tables.into_iter().map(SsTable::iter).collect();
     let write = || {
         let mut writer = Writer::create(path, filter)?;
         for entry in MergeIter::new(sources) {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
             let (key, value) = entry?;
             if value.is_some() || !drop_tombstones {
                 writer.add(&key, value.as_deref())?;
             }
         }
-        writer.finish()
+        writer.finish().map(Some)
     };
-    write().inspect_err(|_| {
+    let result = write();
+    if !matches!(result, Ok(Some(_))) {
         let _ = fs::remove_file(path);
-    })
+    }
+    result
 }
 
 #[cfg(test)]
@@ -101,6 +119,14 @@ mod tests {
             pick(&tables(&[(0, 1), (1, 4), (1, 4), (1, 4), (1, 4), (3, 100)])),
             Some(1..5)
         );
+    }
+
+    #[test]
+    fn being_behind_means_there_is_a_merge_to_do() {
+        let fresh = |n| tables(&[&vec![(0, 1); n][..], &[(1, 1000), (2, 1_000_000)]].concat());
+        assert!(!is_behind(&fresh(MAX_TIER_0_TABLES - 1)));
+        assert!(is_behind(&fresh(MAX_TIER_0_TABLES)));
+        assert_eq!(pick(&fresh(MAX_TIER_0_TABLES)), Some(0..MAX_TIER_0_TABLES));
     }
 
     #[test]

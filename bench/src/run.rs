@@ -18,6 +18,9 @@ use crate::{Args, fail, sys};
 /// Bump when a metric is renamed, removed or changes meaning (adding one is fine).
 const SCHEMA_VERSION: u64 = 1;
 
+/// Threads in the workload of parallel point reads.
+const PARALLEL_READERS: u64 = 4;
+
 struct Config {
     keys: u64,
     reps: usize,
@@ -111,6 +114,7 @@ fn measure(cfg: &Config, work: &Path) -> Vec<(String, Value)> {
     });
     sys::remove_dir(&scratch);
     m.put("load_ops_per_sec", ops_per_sec(n, &loads));
+    m.put("load_settled_ops_per_sec", rate(n, &loads, "settled_ns"));
     m.put("peak_rss_load_bytes", median(&loads, "max_rss_bytes"));
     m.put("write_amp_load", write_amp(&loads, n * entry_bytes));
     let live = n * entry_bytes;
@@ -168,8 +172,8 @@ fn measure(cfg: &Config, work: &Path) -> Vec<(String, Value)> {
         );
     }
 
-    let rate = false_positive_rate(&reads);
-    m.put("filter_false_positive_percent", rate.map(|r| r * 100.0));
+    let wrong = false_positive_rate(&reads);
+    m.put("filter_false_positive_percent", wrong.map(|r| r * 100.0));
 
     progress(&format!(
         "{} range scans of ~{} keys",
@@ -192,6 +196,65 @@ fn measure(cfg: &Config, work: &Path) -> Vec<(String, Value)> {
         ratio(&scans, "stats.blocks_read", "scan_count"),
     );
 
+    progress(&format!(
+        "{} point reads on {PARALLEL_READERS} threads",
+        cfg.read_ops * PARALLEL_READERS
+    ));
+    let ops = cfg.read_ops * PARALLEL_READERS;
+    let reads = repeat(cfg.reps, |_| {
+        let args = [
+            ("n", n.to_string()),
+            ("ops", ops.to_string()),
+            ("threads", PARALLEL_READERS.to_string()),
+            ("seed", cfg.seed.to_string()),
+        ];
+        child("parallel-reads", &base, &args)
+    });
+    m.put("parallel_get_ops_per_sec", ops_per_sec(ops, &reads));
+
+    progress("full scan");
+    let scans = repeat(cfg.reps, |_| child("full-scan", &base, &[]));
+    wrong_results += scans
+        .iter()
+        .filter(|r| r.get("rows") != Some(&(n as f64)))
+        .count() as f64;
+    m.put(
+        "full_scan_ms",
+        median(&scans, "elapsed_ns").map(|ns| ns / 1e6),
+    );
+    m.put("peak_rss_full_scan_bytes", median(&scans, "max_rss_bytes"));
+
+    let mut reads_during_writes = |what: &str, args: &[(&str, String)]| {
+        progress(what);
+        let mut args = args.to_vec();
+        args.extend([("n", n.to_string()), ("seed", cfg.seed.to_string())]);
+        let reads = repeat(cfg.reps, |_| {
+            sys::remove_dir(&scratch);
+            sys::copy_dir(&base, &scratch).unwrap();
+            child("reads-during-writes", &scratch, &args)
+        });
+        wrong_results += sum(&reads, "wrong_results");
+        reads
+    };
+    let reads = reads_during_writes(
+        "point reads now and then during overwrites",
+        &[("ops", n.to_string()), ("pause-us", "100".into())],
+    );
+    m.put("get_during_writes_p50_us", micros(&reads, "get_p50_ns"));
+    m.put("get_during_writes_p99_us", micros(&reads, "get_p99_ns"));
+    m.put(
+        "get_during_writes_max_ms",
+        median(&reads, "get_max_ns").map(|ns| ns / 1e6),
+    );
+    let reads = reads_during_writes(
+        "overwrites during non-stop point reads",
+        &[("millis", "3000".into())],
+    );
+    m.put(
+        "writes_during_reads_per_sec",
+        median(&reads, "writes_per_sec"),
+    );
+
     progress(&format!("overwrite: {n} writes to random existing keys"));
     let overwrites = repeat(cfg.reps, |_| {
         sys::remove_dir(&scratch);
@@ -204,6 +267,15 @@ fn measure(cfg: &Config, work: &Path) -> Vec<(String, Value)> {
         child("overwrite", &scratch, &args)
     });
     m.put("overwrite_ops_per_sec", ops_per_sec(n, &overwrites));
+    m.put(
+        "overwrite_settled_ops_per_sec",
+        rate(n, &overwrites, "settled_ns"),
+    );
+    // Null for parts without background work to wait for.
+    m.put(
+        "write_stalls_overwrite",
+        median(&overwrites, "stats.write_stalls").filter(|_| cfg!(feature = "background")),
+    );
     m.put(
         "write_amp_overwrite",
         write_amp(&overwrites, n * entry_bytes),
@@ -428,9 +500,14 @@ fn micros(runs: &[Report], name: &str) -> Option<f64> {
 }
 
 fn ops_per_sec(ops: u64, runs: &[Report]) -> Option<f64> {
+    rate(ops, runs, "elapsed_ns")
+}
+
+/// The median over runs of `ops` per second, going by a result in nanoseconds.
+fn rate(ops: u64, runs: &[Report], nanos: &str) -> Option<f64> {
     let per_run = runs
         .iter()
-        .map(|r| Some(ops as f64 / (r.get("elapsed_ns")? / 1e9)))
+        .map(|r| Some(ops as f64 / (r.get(nanos)? / 1e9)))
         .collect::<Option<Vec<_>>>()?;
     median_of(per_run)
 }

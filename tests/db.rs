@@ -9,11 +9,13 @@ fn kv(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
     (k.as_bytes().to_vec(), v.as_bytes().to_vec())
 }
 
-/// Without automatic compaction, so that tests can build exact layouts of SSTables.
+/// Without automatic compaction or background threads, so that tests can build exact layouts
+/// of SSTables.
 fn with_threshold(memtable_flush_threshold: usize) -> Options {
     Options {
         memtable_flush_threshold,
         auto_compaction: false,
+        background_compaction: false,
         ..Options::default()
     }
 }

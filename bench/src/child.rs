@@ -3,6 +3,9 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use boostdb::{Db, Options};
@@ -27,6 +30,9 @@ pub fn main(args: &[String]) {
         "scans" => scans(dir, &args, &mut out),
         "overwrite" => overwrite(dir, &args, &mut out),
         "deletes" => deletes(dir, &args, &mut out),
+        "reads-during-writes" => reads_during_writes(dir, &args, &mut out),
+        "parallel-reads" => parallel_reads(dir, &args, &mut out),
+        "full-scan" => full_scan(dir, &mut out),
         "crash-writer" => crash_writer(dir, &args),
         other => fail(&format!("unknown workload {other:?}")),
     }
@@ -92,6 +98,8 @@ fn load(dir: &Path, args: &Args, out: &mut Output) {
         db.put(&key(i), &value(i, 0, VALUE_LEN)).unwrap();
     }
     out.duration("elapsed_ns", start.elapsed());
+    settle(&db);
+    out.duration("settled_ns", start.elapsed());
     out.stats("stats.", &db, before);
 }
 
@@ -195,6 +203,8 @@ fn overwrite(dir: &Path, args: &Args, out: &mut Output) {
         samples.push(t.elapsed().as_nanos() as u64);
     }
     out.duration("elapsed_ns", start.elapsed());
+    settle(&db);
+    out.duration("settled_ns", start.elapsed());
     out.push(
         "put_max_ns",
         samples.iter().max().map_or(0.0, |&ns| ns as f64),
@@ -215,6 +225,7 @@ fn deletes(dir: &Path, args: &Args, out: &mut Output) {
         count += 1;
     }
     out.duration("elapsed_ns", start.elapsed());
+    settle(&db);
     out.push("deleted", count as f64);
     out.stats("stats.", &db, before);
     let wrong = (0..n.min(2000))
@@ -224,6 +235,107 @@ fn deletes(dir: &Path, args: &Args, out: &mut Output) {
         })
         .count();
     out.push("wrong_results", wrong as f64);
+}
+
+/// Point reads of existing keys on one thread, while another writes new values to random
+/// existing keys. Reads pause for `--pause-us` in between; without that they can keep a writer
+/// that needs the same lock from getting it. The writer stops after `--ops` writes or
+/// `--millis`, whichever comes first.
+fn reads_during_writes(dir: &Path, args: &Args, out: &mut Output) {
+    let n: u64 = args.get("n", 0);
+    let ops: u64 = args.get("ops", u64::MAX);
+    let limit = Duration::from_millis(args.get("millis", 3_600_000));
+    let pause = Duration::from_micros(args.get("pause-us", 0));
+    let seed: u64 = args.get("seed", 0);
+    let db = open(dir, false);
+    let done = AtomicBool::new(false);
+    let mut samples = Vec::new();
+    let mut wrong = 0;
+    let start = Instant::now();
+    let writes = thread::scope(|s| {
+        let writer = s.spawn(|| {
+            let mut rng = Rng::new(seed);
+            let mut writes = 0;
+            while writes < ops && start.elapsed() < limit {
+                let i = rng.below(n);
+                writes += 1;
+                db.put(&key(i), &value(i, writes, VALUE_LEN)).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            writes
+        });
+        let mut rng = Rng::new(!seed);
+        while !done.load(Ordering::Relaxed) {
+            let k = key(rng.below(n));
+            let t = Instant::now();
+            let found = db.get(&k).unwrap();
+            samples.push(t.elapsed().as_nanos() as u64);
+            wrong += u64::from(found.is_none());
+            if !pause.is_zero() {
+                thread::sleep(pause);
+            }
+        }
+        writer.join().unwrap()
+    });
+    out.push(
+        "writes_per_sec",
+        writes as f64 / start.elapsed().as_secs_f64(),
+    );
+    out.push(
+        "get_max_ns",
+        samples.iter().max().map_or(0.0, |&ns| ns as f64),
+    );
+    out.percentiles("get_", &mut samples);
+    out.push("wrong_results", wrong as f64);
+}
+
+/// `--ops` point reads of existing keys, split between `--threads` threads.
+fn parallel_reads(dir: &Path, args: &Args, out: &mut Output) {
+    let n: u64 = args.get("n", 0);
+    let ops: u64 = args.get("ops", 0);
+    let threads: u64 = args.get("threads", 1);
+    let seed: u64 = args.get("seed", 0);
+    let db = &open(dir, false);
+    let ready = &Barrier::new(threads as usize + 1);
+    let mut start = Instant::now();
+    thread::scope(|s| {
+        for t in 0..threads {
+            s.spawn(move || {
+                let mut rng = Rng::new(seed + t);
+                ready.wait();
+                for _ in 0..ops / threads {
+                    assert!(db.get(&key(rng.below(n))).unwrap().is_some());
+                }
+            });
+        }
+        ready.wait();
+        start = Instant::now();
+    });
+    out.duration("elapsed_ns", start.elapsed());
+    out.push("reads", (ops / threads * threads) as f64);
+}
+
+/// Reads the whole database in key order, keeping nothing.
+fn full_scan(dir: &Path, out: &mut Output) {
+    let db = open(dir, false);
+    let start = Instant::now();
+    #[cfg(feature = "background")]
+    let rows = db.iter(None, None).fold(0, |rows, entry| {
+        entry.unwrap();
+        rows + 1
+    });
+    #[cfg(not(feature = "background"))]
+    let rows = db.scan(None, None).unwrap().len();
+    out.duration("elapsed_ns", start.elapsed());
+    out.push("rows", rows as f64);
+}
+
+/// Waits for flushes and compactions that go on after the writes that caused them, so that
+/// every part is counted and measured in the state it settles in.
+fn settle(db: &Db) {
+    #[cfg(feature = "background")]
+    db.wait_for_background_work().unwrap();
+    let _ = db;
 }
 
 /// Writes keys `--start`, `--start + 1`, ... with `sync_writes` on, printing each index
@@ -257,10 +369,11 @@ struct Counters {
     compactions: u64,
     filter_skips: u64,
     filter_false_positives: u64,
+    write_stalls: u64,
 }
 
 impl Counters {
-    fn fields(self) -> [(&'static str, u64); 9] {
+    fn fields(self) -> [(&'static str, u64); 10] {
         [
             ("sstables_checked", self.sstables_checked),
             ("blocks_read", self.blocks_read),
@@ -271,6 +384,7 @@ impl Counters {
             ("compactions", self.compactions),
             ("filter_skips", self.filter_skips),
             ("filter_false_positives", self.filter_false_positives),
+            ("write_stalls", self.write_stalls),
         ]
     }
 
@@ -288,6 +402,7 @@ impl Counters {
             compactions: f(self.compactions, other.compactions),
             filter_skips: f(self.filter_skips, other.filter_skips),
             filter_false_positives: f(self.filter_false_positives, other.filter_false_positives),
+            write_stalls: f(self.write_stalls, other.write_stalls),
         }
     }
 
@@ -318,6 +433,8 @@ fn counters(db: &Db) -> Option<Counters> {
         filter_skips: s.filter_skips,
         #[cfg(feature = "bloom")]
         filter_false_positives: s.filter_false_positives,
+        #[cfg(feature = "background")]
+        write_stalls: s.write_stalls,
         // Zero is right for a part from before there was such a thing to count.
         ..Counters::default()
     })

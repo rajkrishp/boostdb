@@ -11,13 +11,15 @@ use boostdb::{Db, Options};
 
 const DIR_VAR: &str = "BOOSTDB_CRASH_DIR";
 const START_VAR: &str = "BOOSTDB_CRASH_START";
+const BACKGROUND_VAR: &str = "BOOSTDB_CRASH_BACKGROUND";
 
-fn open(dir: &Path) -> Db {
+fn open(dir: &Path, background_compaction: bool) -> Db {
     let options = Options {
         // A killed process loses nothing it handed to the OS, and without an fsync per write
         // it gets through many more flushes and compactions.
         sync_writes: false,
         memtable_flush_threshold: 400,
+        background_compaction,
         ..Options::default()
     };
     Db::open_with(dir, options).unwrap()
@@ -44,7 +46,8 @@ fn writer() {
     let Ok(dir) = std::env::var(DIR_VAR) else {
         return;
     };
-    let db = open(Path::new(&dir));
+    let background = std::env::var(BACKGROUND_VAR).unwrap() == "true";
+    let db = open(Path::new(&dir), background);
     let mut stdout = std::io::stdout().lock();
     for i in std::env::var(START_VAR).unwrap().parse().unwrap().. {
         match write(i) {
@@ -66,10 +69,13 @@ fn survives_being_killed() {
     // many rounds that takes depends on how fast the disk syncs.
     let mut round = 0;
     while round < 40 || next < 1500 {
+        // Three out of four rounds, so that each way also finds what the other left behind.
+        let background = round % 4 != 3;
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["writer", "--exact", "--ignored", "--nocapture"])
             .env(DIR_VAR, dir.path())
             .env(START_VAR, next.to_string())
+            .env(BACKGROUND_VAR, background.to_string())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -91,7 +97,7 @@ fn survives_being_killed() {
             next += 1;
         }
 
-        let db = open(dir.path());
+        let db = open(dir.path(), background);
         let found: BTreeMap<_, _> = db.scan(None, None).unwrap().into_iter().collect();
         if found != model {
             // The write in progress when the kill came may have made it into the log.

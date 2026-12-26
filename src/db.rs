@@ -5,21 +5,35 @@
 //! Flushes and compactions write their new files first, then replace the manifest, then
 //! delete the files that made obsolete. A crash before the replacement leaves new files
 //! that aren't listed, and a crash after it leaves old ones; either way, open deletes them.
+//!
+//! Reads work on a [`View`]: the memtables and SSTables that make up the database at one
+//! moment. A view never changes. A full memtable, a finished flush and a finished compaction
+//! each put a new view in its place, and what only older views refer to goes away with the
+//! last reader using them. So reads hold no lock while they read files, and writes hold none
+//! that reads need while they write them.
+//!
+//! When a memtable is full, the write that notices freezes it, starts a new memtable and log,
+//! and goes on. One background thread flushes frozen memtables, another merges SSTables.
+//!
+//! A thread that needs several locks takes them in this order: `writer`, `merging`,
+//! `manifest`, the state in `background`, `view`, and those inside a memtable.
 
 use std::fs::{self, File};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::thread::{self, JoinHandle};
 
-use crate::Entry;
+use crate::background::Background;
 use crate::bloom::{self, Filter};
 use crate::compaction;
 use crate::error::{Error, Result};
 use crate::manifest::{Manifest, TableMeta};
-use crate::memtable::MemTable;
-use crate::merge::MergeIter;
+use crate::memtable::{LATEST, MemTable};
+use crate::snapshot::{Iter, Snapshot};
 use crate::sstable::{self, SsTable};
-use crate::wal::{Record, Wal};
+use crate::wal::{self, Record, Wal};
 
 pub const MAX_KEY_SIZE: usize = 64 * 1024;
 pub const MAX_VALUE_SIZE: usize = 64 * 1024 * 1024;
@@ -35,11 +49,19 @@ pub struct Options {
     /// (Flushes to SSTables are always fsynced.)
     pub sync_writes: bool,
     /// Flush the memtable to an SSTable once its keys and values exceed this many bytes.
-    /// The flush, and any compaction it leads to, happens at the start of the next write, so
-    /// if either fails, that write returns `Err` without having been applied.
+    /// Up to two memtables of this size are in memory: one being written, one being flushed.
     pub memtable_flush_threshold: usize,
     /// Merge SSTables as they accumulate. With `false`, only [`Db::compact`] merges them.
     pub auto_compaction: bool,
+    /// Flush and compact on background threads, so that writes rarely wait for them. If either
+    /// fails, the next write returns the error without having been applied, and writes are
+    /// refused until the database is reopened. Reads go on.
+    ///
+    /// With `false`, both happen at the start of the write that made them necessary. That
+    /// write can take as long as rewriting the whole database, but what is on disk after a
+    /// given series of writes is always the same. If a flush or compaction fails, that write
+    /// returns the error without having been applied, and the next one tries again.
+    pub background_compaction: bool,
     /// Size of the bloom filters that let `get` skip SSTables without the key, held in memory.
     /// At the default 10 bits, about 0.8% of the tables that could be skipped are not; more
     /// bits lower that. 0 writes SSTables without filters.
@@ -52,6 +74,7 @@ impl Default for Options {
             sync_writes: true,
             memtable_flush_threshold: 4 * 1024 * 1024,
             auto_compaction: true,
+            background_compaction: true,
             bloom_bits_per_key: 10,
         }
     }
@@ -80,44 +103,99 @@ pub struct Stats {
     pub compaction_bytes_written: u64,
     /// Compactions: merges of several SSTables into one.
     pub compactions: u64,
+    /// Writes that had to wait for a flush or for compactions on a background thread.
+    pub write_stalls: u64,
+}
+
+/// The counters behind [`Stats`].
+#[derive(Default)]
+struct Counters {
+    sstables_checked: AtomicU64,
+    filter_skips: AtomicU64,
+    filter_false_positives: AtomicU64,
+    blocks_read: Arc<AtomicU64>,
+    wal_bytes_written: AtomicU64,
+    sstable_bytes_written: AtomicU64,
+    flushes: AtomicU64,
+    compaction_bytes_written: AtomicU64,
+    compactions: AtomicU64,
+    write_stalls: AtomicU64,
+}
+
+fn add(counter: &AtomicU64, n: u64) {
+    counter.fetch_add(n, Ordering::Relaxed);
 }
 
 /// A key-value database stored in a directory. Safe to share across threads.
+///
+/// Dropping it waits for a flush in progress, but abandons compactions and doesn't flush the
+/// memtable; the next open recovers its contents from the log and picks up where this left off.
 pub struct Db {
+    shared: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// What the background threads share with the [`Db`] they belong to.
+struct Shared {
     path: PathBuf,
     options: Options,
-    inner: Mutex<Inner>,
+    /// Held for the whole of a write, so that the log and the memtable agree on the order.
+    writer: Mutex<Writer>,
+    /// Held during a compaction, so that there is one at a time.
+    merging: Mutex<()>,
+    /// The manifest on disk. Held while replacing it and `view` to match.
+    manifest: Mutex<Manifest>,
+    /// Only held to look at it or to replace it, never while doing I/O.
+    view: RwLock<Arc<View>>,
+    background: Background,
+    /// The number the next new log or merged SSTable gets.
+    next_number: AtomicU64,
+    counters: Counters,
     // Holds an exclusive OS lock on the directory for as long as the Db is open.
     _lock: File,
 }
 
-struct Inner {
+struct Writer {
+    /// The log of the view's memtable.
     wal: Wal,
     /// The number of `wal`'s file, and of the SSTable its memtable will be flushed to.
-    wal_number: u64,
-    /// The oldest log holding part of the memtable. It is `wal_number` unless a crash left an
-    /// earlier log beside the current one.
+    log_number: u64,
+    /// The oldest log holding part of the memtable. It is `log_number` unless the database was
+    /// opened with several logs to recover.
     oldest_log: u64,
-    /// The number the next new log or merged SSTable gets.
-    next_number: u64,
-    memtable: MemTable,
-    /// Newest first.
-    tables: Vec<Table>,
-    /// `blocks_read` here covers only tables that compaction has since removed; each live
-    /// table keeps its own count.
-    stats: Stats,
 }
 
-impl Inner {
-    fn table_metas(&self) -> Vec<TableMeta> {
-        self.tables.iter().map(|t| t.meta).collect()
-    }
+/// The database at one moment, except that `memtable` goes on being written to until a newer
+/// view freezes it. Whatever is earlier in here is newer.
+#[derive(Clone)]
+pub(crate) struct View {
+    pub memtable: Arc<MemTable>,
+    /// A full memtable, until it has been flushed.
+    pub frozen: Option<Frozen>,
+    /// Newest first, as in the manifest.
+    pub tables: Vec<Table>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Frozen {
+    pub memtable: Arc<MemTable>,
+    /// Numbers of the logs it came from. The SSTable gets the last one.
+    logs: RangeInclusive<u64>,
+    /// The first log of the memtable that followed it.
+    next_log: u64,
 }
 
 /// A live SSTable and its entry in the manifest.
-struct Table {
+#[derive(Clone)]
+pub(crate) struct Table {
     meta: TableMeta,
-    sst: SsTable,
+    pub sst: Arc<SsTable>,
+}
+
+impl View {
+    fn table_metas(&self) -> Vec<TableMeta> {
+        self.tables.iter().map(|t| t.meta).collect()
+    }
 }
 
 impl Db {
@@ -163,41 +241,40 @@ impl Db {
             let file = path.join(file_name(n, kind));
             Error::Corruption(format!("{}: listed but missing", file.display()))
         };
+        let counters = Counters::default();
         let mut tables = Vec::new();
         for &meta in &manifest.tables {
             if !files.contains(&(meta.number, Kind::Table)) {
                 return Err(missing(Kind::Table, meta.number));
             }
-            let sst = SsTable::open(&path.join(file_name(meta.number, Kind::Table)))?;
+            let table_path = path.join(file_name(meta.number, Kind::Table));
+            let sst = Arc::new(SsTable::open(
+                &table_path,
+                Arc::clone(&counters.blocks_read),
+            )?);
             tables.push(Table { meta, sst });
         }
         if existing.is_some() && !files.contains(&(manifest.log_number, Kind::Log)) {
             return Err(missing(Kind::Log, manifest.log_number));
         }
 
-        // A crash during a flush can leave the next log, still empty, beside the current one.
-        // Replay them all in order and carry on with the last.
-        let mut memtable = MemTable::new();
-        let mut current = None;
-        for n in numbers(Kind::Log).filter(|&n| listed(Kind::Log, n)) {
-            let (wal, records) =
-                Wal::open(&path.join(file_name(n, Kind::Log)), options.sync_writes)?;
-            for record in records {
-                match record {
-                    Record::Put { key, value } => memtable.put(key, value),
-                    Record::Delete { key } => memtable.delete(key),
-                }
-            }
-            current = Some((wal, n));
+        // There can be several logs: a crash can come before a frozen memtable was flushed.
+        // Replay them all in order into one memtable, and carry on with the last.
+        let mut logs: Vec<u64> = numbers(Kind::Log)
+            .filter(|&n| listed(Kind::Log, n))
+            .collect();
+        let log_number = logs.pop().unwrap_or(manifest.log_number);
+        let log_path = |n| path.join(file_name(n, Kind::Log));
+        check_finished_logs(&logs, log_number, log_path)?;
+        let memtable = MemTable::new();
+        for n in logs {
+            let (mut wal, records) = Wal::open(&log_path(n), options.sync_writes)?;
+            // As when freezing a memtable: before anything goes into the next log.
+            wal.sync()?;
+            records.into_iter().for_each(|r| memtable.apply(r));
         }
-        let (wal, wal_number) = match current {
-            Some(current) => current,
-            None => {
-                let n = manifest.log_number;
-                let (wal, _) = Wal::open(&path.join(file_name(n, Kind::Log)), options.sync_writes)?;
-                (wal, n)
-            }
-        };
+        let (wal, records) = Wal::open(&log_path(log_number), options.sync_writes)?;
+        records.into_iter().for_each(|r| memtable.apply(r));
         sync_dir(&path)?;
         if existing.is_none() {
             manifest.write(&path)?;
@@ -209,24 +286,48 @@ impl Db {
         }
 
         let newest_table = manifest.tables.iter().map(|t| t.number).max();
-        Ok(Db {
+        let shared = Arc::new(Shared {
             path,
             options,
-            inner: Mutex::new(Inner {
+            writer: Mutex::new(Writer {
                 wal,
-                wal_number,
+                log_number,
                 oldest_log: manifest.log_number,
-                next_number: wal_number.max(newest_table.unwrap_or(0)) + 1,
-                memtable,
-                tables,
-                stats: Stats::default(),
             }),
+            merging: Mutex::new(()),
+            manifest: Mutex::new(manifest),
+            view: RwLock::new(Arc::new(View {
+                memtable: Arc::new(memtable),
+                frozen: None,
+                tables,
+            })),
+            background: Background::default(),
+            next_number: AtomicU64::new(log_number.max(newest_table.unwrap_or(0)) + 1),
+            counters,
             _lock: lock,
-        })
+        });
+        let mut db = Db {
+            shared,
+            threads: Vec::new(),
+        };
+        if db.shared.options.background_compaction {
+            db.spawn("boostdb-flush", Shared::flush_in_background)?;
+            if db.shared.options.auto_compaction {
+                db.spawn("boostdb-compact", Shared::merge_in_background)?;
+            }
+        }
+        Ok(db)
+    }
+
+    fn spawn(&mut self, name: &str, body: fn(&Shared)) -> Result<()> {
+        let shared = Arc::clone(&self.shared);
+        let thread = thread::Builder::new().name(name.to_string());
+        self.threads.push(thread.spawn(move || body(&shared))?);
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.shared.path
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -234,218 +335,395 @@ impl Db {
         if value.len() > MAX_VALUE_SIZE {
             return Err(Error::ValueTooLarge(value.len()));
         }
-        let mut inner = self.lock();
-        self.make_room(&mut inner)?;
-        let written = inner.wal.append(&Record::Put {
+        self.shared.write(Record::Put {
             key: key.to_vec(),
             value: value.to_vec(),
-        })?;
-        inner.stats.wal_bytes_written += written as u64;
-        inner.memtable.put(key.to_vec(), value.to_vec());
-        Ok(())
+        })
     }
 
     pub fn delete(&self, key: &[u8]) -> Result<()> {
         check_key(key)?;
-        let mut inner = self.lock();
-        self.make_room(&mut inner)?;
-        let written = inner.wal.append(&Record::Delete { key: key.to_vec() })?;
-        inner.stats.wal_bytes_written += written as u64;
-        inner.memtable.delete(key.to_vec());
-        Ok(())
+        self.shared.write(Record::Delete { key: key.to_vec() })
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let mut guard = self.lock();
-        if let Some(value) = guard.memtable.get(key) {
-            return Ok(value.map(<[u8]>::to_vec));
+        self.get_from(&self.shared.view(), LATEST, key)
+    }
+
+    /// The value of `key` in `view`, ignoring writes to its memtable after `seq`.
+    pub(crate) fn get_from(&self, view: &View, seq: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(value) = view.memtable.get(key, seq) {
+            return Ok(value);
         }
-        let inner = &mut *guard;
+        if let Some(frozen) = &view.frozen
+            && let Some(value) = frozen.memtable.get(key, LATEST)
+        {
+            return Ok(value);
+        }
         let hash = bloom::hash(key);
-        for table in &inner.tables {
-            inner.stats.sstables_checked += 1;
-            if !table.sst.may_contain(hash) {
-                inner.stats.filter_skips += 1;
-                continue;
+        // Counted here and added up once, because threads slow each other down when they
+        // update the same counters.
+        let (mut checked, mut skips, mut false_positives) = (0, 0, 0);
+        let mut search = || {
+            for Table { sst, .. } in &view.tables {
+                checked += 1;
+                if !sst.may_contain(hash) {
+                    skips += 1;
+                    continue;
+                }
+                if let Some(value) = sst.get(key)? {
+                    return Ok(value);
+                }
+                false_positives += u64::from(sst.has_filter());
             }
-            if let Some(value) = table.sst.get(key)? {
-                return Ok(value);
-            }
-            inner.stats.filter_false_positives += u64::from(table.sst.has_filter());
-        }
-        Ok(None)
+            Ok(None)
+        };
+        let result = search();
+        let counters = &self.shared.counters;
+        add(&counters.sstables_checked, checked);
+        add(&counters.filter_skips, skips);
+        add(&counters.filter_false_positives, false_positives);
+        result
     }
 
     /// Live key-value pairs with keys in `[start, end)`, in key order.
-    /// A `None` bound is unbounded.
+    /// A `None` bound is unbounded. Holds all of them in memory; [`Db::iter`] doesn't.
     pub fn scan(
         &self,
         start: Option<&[u8]>,
         end: Option<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let inner = self.lock();
-        let mut sources: Vec<Box<dyn Iterator<Item = Result<Entry>> + '_>> =
-            Vec::with_capacity(1 + inner.tables.len());
-        sources.push(Box::new(
-            inner
-                .memtable
-                .range(start, end)
-                .map(|(k, v)| Ok((k.to_vec(), v.map(<[u8]>::to_vec)))),
-        ));
-        for table in &inner.tables {
-            sources.push(Box::new(table.sst.range(start, end)));
-        }
-        MergeIter::new(sources)
-            .filter_map(|entry| match entry {
-                Ok((key, Some(value))) => Some(Ok((key, value))),
-                Ok((_, None)) => None,
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
+        self.iter(start, end).collect()
+    }
+
+    /// Iterates over the live key-value pairs with keys in `[start, end)`, in key order, as of
+    /// now: writes made while iterating don't show, and aren't held up.
+    /// A `None` bound is unbounded.
+    pub fn iter(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Iter<'_> {
+        self.snapshot().iter(start, end)
+    }
+
+    /// The database as of now, to read from while writes go on.
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        Snapshot::new(self, self.shared.view())
     }
 
     /// Flushes the memtable and merges every SSTable into one, dropping all overwritten
     /// values and tombstones. Compaction also happens on its own as SSTables accumulate;
     /// this is for reclaiming space right away, and rewrites the whole database.
+    ///
+    /// Other threads can go on writing. What they write meanwhile may not be included.
     pub fn compact(&self) -> Result<()> {
-        let mut inner = self.lock();
-        if inner.memtable.range(None, None).next().is_some() {
-            self.flush(&mut inner)?;
-        }
-        if inner.tables.is_empty() {
+        self.shared.flush_all()?;
+        self.shared
+            .merge(|tables| (!tables.is_empty()).then_some(0..tables.len()))?;
+        self.shared.background.notify(); // writes may have been waiting for a merge
+        Ok(())
+    }
+
+    /// Blocks until background threads have flushed and compacted all there is to for now.
+    /// The memtable isn't flushed unless it was full. There may never be such a moment while
+    /// other threads keep writing.
+    pub fn wait_for_background_work(&self) -> Result<()> {
+        let shared = &self.shared;
+        shared.background.check()?;
+        if !shared.options.background_compaction {
             return Ok(());
         }
-        let all = 0..inner.tables.len();
-        self.merge_tables(&mut inner, all)
+        shared.background.wait_until_idle(|| {
+            shared.view().frozen.is_none() && shared.next_automatic_merge().is_none()
+        })
     }
 
     /// Counters of the work done since the database was opened.
     pub fn stats(&self) -> Stats {
-        let inner = self.lock();
+        let counters = &self.shared.counters;
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         Stats {
-            blocks_read: inner.stats.blocks_read + blocks_read(&inner.tables),
-            ..inner.stats
+            sstables_checked: get(&counters.sstables_checked),
+            filter_skips: get(&counters.filter_skips),
+            filter_false_positives: get(&counters.filter_false_positives),
+            blocks_read: get(&counters.blocks_read),
+            wal_bytes_written: get(&counters.wal_bytes_written),
+            sstable_bytes_written: get(&counters.sstable_bytes_written),
+            flushes: get(&counters.flushes),
+            compaction_bytes_written: get(&counters.compaction_bytes_written),
+            compactions: get(&counters.compactions),
+            write_stalls: get(&counters.write_stalls),
         }
     }
+}
 
-    /// Flushes the memtable if it has outgrown the threshold, then runs any compactions that
-    /// have become due.
-    fn make_room(&self, inner: &mut Inner) -> Result<()> {
-        if inner.memtable.approximate_size() <= self.options.memtable_flush_threshold {
-            return Ok(());
+impl Drop for Db {
+    fn drop(&mut self) {
+        self.shared.background.close();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
         }
-        self.flush(inner)?;
-        while self.options.auto_compaction
-            && let Some(range) = compaction::pick(&inner.table_metas())
-        {
-            self.merge_tables(inner, range)?;
-        }
+    }
+}
+
+impl Shared {
+    fn write(&self, record: Record) -> Result<()> {
+        let mut writer = self.writer();
+        self.background.check()?;
+        self.make_room(&mut writer)?;
+        let written = writer
+            .wal
+            .append(&record)
+            .inspect_err(|_| self.background.fail(None))?;
+        add(&self.counters.wal_bytes_written, written as u64);
+        self.view().memtable.apply(record);
         Ok(())
     }
 
-    /// Writes the memtable to an SSTable, then switches to a fresh log and memtable.
-    fn flush(&self, inner: &mut Inner) -> Result<()> {
-        let number = inner.wal_number;
-        let table_path = self.file_path(number, Kind::Table);
-        let written = sstable::write(
-            &table_path,
-            inner.memtable.range(None, None),
-            self.new_filter(inner.memtable.len() as u64),
-        )?;
-        let table = Table {
-            meta: TableMeta {
-                number,
-                tier: 0,
-                entries: written.entries,
-            },
-            sst: SsTable::open(&table_path)?,
-        };
-        let new_number = inner.next_number;
+    /// Replaces the memtable if it has outgrown the threshold. With background threads, this
+    /// waits if they haven't finished with the previous one or are too far behind; without,
+    /// it does the flush and any compactions that have become due.
+    fn make_room(&self, writer: &mut Writer) -> Result<()> {
+        if !self.options.background_compaction {
+            self.flush_frozen()?; // left by an earlier attempt that failed
+        }
+        if self.view().memtable.read().approximate_size() <= self.options.memtable_flush_threshold {
+            return Ok(());
+        }
+        if self.options.background_compaction {
+            if !self.has_room() {
+                add(&self.counters.write_stalls, 1);
+                self.background.wait_until(|| self.has_room())?;
+            }
+            return self.freeze(writer);
+        }
+        self.freeze(writer)?;
+        self.flush_frozen()?;
+        while self.options.auto_compaction && self.merge(compaction::pick)? {}
+        Ok(())
+    }
+
+    /// Whether another memtable may be frozen.
+    fn has_room(&self) -> bool {
+        let view = self.view();
+        view.frozen.is_none()
+            && !(self.options.auto_compaction && compaction::is_behind(&view.table_metas()))
+    }
+
+    /// Sets the memtable aside to be flushed, and starts a new one with a log of its own.
+    /// There must be no frozen memtable already. If this fails, nothing has changed.
+    fn freeze(&self, writer: &mut Writer) -> Result<()> {
+        let next_log = self.next_number.fetch_add(1, Ordering::Relaxed);
         let (wal, _) = Wal::open(
-            &self.file_path(new_number, Kind::Log),
+            &self.file_path(next_log, Kind::Log),
             self.options.sync_writes,
         )?;
+        if self.options.background_compaction {
+            // Writes are about to go to the new log while the old one is still needed. After a
+            // power loss, the new one must not be there without all of the old one, which
+            // would be a gap in the middle of the history. Nor may it be missing if a write to
+            // it is acknowledged as durable.
+            writer
+                .wal
+                .sync()
+                .inspect_err(|_| self.background.fail(None))?;
+            sync_dir(&self.path)?;
+        }
+        writer.wal = wal;
+        let oldest = std::mem::replace(&mut writer.oldest_log, next_log);
+        let newest = std::mem::replace(&mut writer.log_number, next_log);
+        self.update_view(|view| {
+            view.frozen = Some(Frozen {
+                memtable: std::mem::take(&mut view.memtable),
+                logs: oldest..=newest,
+                next_log,
+            });
+        });
+        self.background.notify();
+        Ok(())
+    }
 
-        let mut metas = inner.table_metas();
-        metas.insert(0, table.meta);
-        self.commit(inner, new_number, metas)?;
+    fn flush_in_background(&self) {
+        self.background
+            .run(|| self.view().frozen.clone(), |frozen| self.flush(&frozen));
+    }
 
-        inner.next_number += 1;
-        inner.tables.insert(0, table);
-        inner.wal = wal;
-        inner.wal_number = new_number;
-        let flushed_logs = std::mem::replace(&mut inner.oldest_log, new_number)..=number;
-        inner.memtable = MemTable::new();
-        inner.stats.sstable_bytes_written += written.bytes;
-        inner.stats.flushes += 1;
-        for log in flushed_logs {
+    fn merge_in_background(&self) {
+        self.background.run(
+            || self.next_automatic_merge(),
+            // Decided again there, since `compact` may have got to it first.
+            |_| self.merge(compaction::pick).map(|_| ()),
+        );
+    }
+
+    fn next_automatic_merge(&self) -> Option<Range<usize>> {
+        if !self.options.auto_compaction {
+            return None;
+        }
+        compaction::pick(&self.view().table_metas())
+    }
+
+    /// Flushes everything written so far.
+    fn flush_all(&self) -> Result<()> {
+        let mut writer = self.writer();
+        self.background.check()?;
+        self.finish_flush()?;
+        if self.view().memtable.read().len() == 0 {
+            return Ok(());
+        }
+        self.freeze(&mut writer)?;
+        if !self.options.background_compaction {
+            return self.flush_frozen();
+        }
+        // Later writes needn't wait, and may freeze the next memtable once this one is flushed.
+        let next_log = writer.log_number;
+        drop(writer);
+        self.background.wait_until(|| {
+            let view = self.view();
+            view.frozen.as_ref().is_none_or(|f| f.next_log != next_log)
+        })
+    }
+
+    /// Sees to it that there is no frozen memtable.
+    fn finish_flush(&self) -> Result<()> {
+        if self.options.background_compaction {
+            self.background.wait_until(|| self.view().frozen.is_none())
+        } else {
+            self.flush_frozen()
+        }
+    }
+
+    /// Flushes the frozen memtable, if there is one, on this thread.
+    fn flush_frozen(&self) -> Result<()> {
+        let frozen = self.view().frozen.clone();
+        frozen.map_or(Ok(()), |frozen| self.flush(&frozen))
+    }
+
+    /// Writes the frozen memtable to an SSTable and lets go of it and its logs.
+    fn flush(&self, frozen: &Frozen) -> Result<()> {
+        let number = *frozen.logs.end();
+        let path = self.file_path(number, Kind::Table);
+        let entries = frozen.memtable.read();
+        // Snapshots that need older versions have the memtable.
+        let written = sstable::write(&path, entries.iter(), self.new_filter(entries.len() as u64))?;
+        drop(entries);
+        let table = self.open_table(number, 0, written.entries)?;
+
+        self.install(
+            |manifest| {
+                manifest.log_number = frozen.next_log;
+                manifest.tables.insert(0, table.meta);
+            },
+            |view| {
+                view.frozen = None;
+                view.tables.insert(0, table.clone());
+            },
+        )?;
+        add(&self.counters.sstable_bytes_written, written.bytes);
+        add(&self.counters.flushes, 1);
+        for log in frozen.logs.clone() {
             // If this fails, the next open deletes it instead.
             let _ = fs::remove_file(self.file_path(log, Kind::Log));
         }
         Ok(())
     }
 
-    /// Merges the tables at `range` into one that takes their place.
-    fn merge_tables(&self, inner: &mut Inner, range: Range<usize>) -> Result<()> {
-        // A failed commit leaves it unknown which files the manifest lists.
-        if inner.wal.is_poisoned() {
+    /// Merges the SSTables that `pick` chooses, if any, into one that takes their place.
+    /// Returns whether there were any. Abandoned if the database is closed meanwhile.
+    fn merge(&self, pick: impl Fn(&[TableMeta]) -> Option<Range<usize>>) -> Result<bool> {
+        let _merging = self.merging.lock().unwrap_or_else(|e| e.into_inner());
+        // Not kept, so as not to hold on to its memtables during the merge.
+        let tables = self.view().tables.clone();
+        let metas: Vec<TableMeta> = tables.iter().map(|t| t.meta).collect();
+        let Some(range) = pick(&metas) else {
+            return Ok(false);
+        };
+        if self.background.has_failed() {
             return Err(Error::WalPoisoned);
         }
-        let inputs = &inner.tables[range.clone()];
-        // Taken before the merge reads them, so that only `get` and `scan` are counted.
-        let inputs_blocks_read = blocks_read(inputs);
-        let number = inner.next_number;
+        // Flushes can add newer tables meanwhile, but not older ones.
+        let drop_tombstones = range.end == tables.len();
+        let inputs = &tables[range];
+        let number = self.next_number.fetch_add(1, Ordering::Relaxed);
         let path = self.file_path(number, Kind::Table);
-        let written = compaction::merge(
-            inputs.iter().map(|t| &t.sst),
+        let Some(written) = compaction::merge(
+            inputs.iter().map(|t| &*t.sst),
             &path,
-            range.end == inner.tables.len(),
+            drop_tombstones,
             // Too big if the tables share keys, but how many is only known after the merge.
             self.new_filter(inputs.iter().map(|t| t.meta.entries).sum()),
-        )?;
+            self.background.closing(),
+        )?
+        else {
+            return Ok(false);
+        };
         let merged = if written.entries > 0 {
-            Some(Table {
-                meta: TableMeta {
-                    number,
-                    tier: inputs.iter().map(|t| t.meta.tier).max().unwrap_or(0) + 1,
-                    entries: written.entries,
-                },
-                sst: SsTable::open(&path)?,
-            })
+            let tier = inputs.iter().map(|t| t.meta.tier).max().unwrap_or(0) + 1;
+            Some(self.open_table(number, tier, written.entries)?)
         } else {
             let _ = fs::remove_file(&path); // everything in it was deleted
             None
         };
 
-        let mut metas = inner.table_metas();
-        metas.splice(range.clone(), merged.iter().map(|t| t.meta));
-        self.commit(inner, inner.oldest_log, metas)?;
-
-        inner.next_number += 1;
-        inner.stats.blocks_read += inputs_blocks_read;
-        inner.stats.compaction_bytes_written += written.bytes;
-        inner.stats.compactions += 1;
-        let replaced: Vec<Table> = inner.tables.splice(range, merged).collect();
-        for Table { meta, sst } in replaced {
-            drop(sst); // Windows can't delete an open file
-            // If this fails, the next open deletes it instead.
-            let _ = fs::remove_file(self.file_path(meta.number, Kind::Table));
+        // The inputs are still next to each other, but maybe further back than they were.
+        let position = |metas: &[TableMeta]| {
+            let start = metas.iter().position(|t| *t == inputs[0].meta);
+            let start = start.expect("only a merge removes tables, and this is the only one");
+            start..start + inputs.len()
+        };
+        self.install(
+            |manifest| {
+                let range = position(&manifest.tables);
+                let merged = merged.iter().map(|t| t.meta);
+                manifest.tables.splice(range, merged);
+            },
+            |view| {
+                let range = position(&view.table_metas());
+                view.tables.splice(range, merged.clone());
+            },
+        )?;
+        for table in inputs {
+            table.sst.delete_when_unused();
         }
-        Ok(())
+        add(&self.counters.compaction_bytes_written, written.bytes);
+        add(&self.counters.compactions, 1);
+        Ok(true)
     }
 
-    /// Makes a flush or compaction take effect by replacing the manifest. The new files it
-    /// lists must be written, but this makes their directory entries durable.
-    fn commit(&self, inner: &mut Inner, log_number: u64, tables: Vec<TableMeta>) -> Result<()> {
-        if inner.wal.is_poisoned() {
+    /// Makes a flush or compaction take effect by changing the manifest, and then the view to
+    /// match. The new files it lists must be written, but this makes their directory entries
+    /// durable.
+    fn install(
+        &self,
+        change: impl FnOnce(&mut Manifest),
+        update: impl FnOnce(&mut View),
+    ) -> Result<()> {
+        let mut manifest = self.manifest.lock().unwrap_or_else(|e| e.into_inner());
+        // A failed replacement leaves it unknown which files the manifest lists.
+        if self.background.has_failed() {
             return Err(Error::WalPoisoned);
         }
+        let mut changed = manifest.clone();
+        change(&mut changed);
         sync_dir(&self.path)?;
         // If this fails, a reopen may see either manifest, and may treat the current log as
         // flushed. Stop accepting writes, which could otherwise be lost; reopening recovers.
-        Manifest { log_number, tables }
+        changed
             .write(&self.path)
-            .inspect_err(|_| inner.wal.poison())
+            .inspect_err(|_| self.background.fail(None))?;
+        *manifest = changed;
+        self.update_view(update);
+        Ok(())
+    }
+
+    fn open_table(&self, number: u64, tier: u32, entries: u64) -> Result<Table> {
+        let blocks_read = Arc::clone(&self.counters.blocks_read);
+        let sst = SsTable::open(&self.file_path(number, Kind::Table), blocks_read)?;
+        Ok(Table {
+            meta: TableMeta {
+                number,
+                tier,
+                entries,
+            },
+            sst: Arc::new(sst),
+        })
     }
 
     fn new_filter(&self, keys: u64) -> Option<Filter> {
@@ -456,12 +734,48 @@ impl Db {
         self.path.join(file_name(number, kind))
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        // A panic while holding the lock can't leave Inner half-updated in a way that
-        // matters: the WAL poisons itself on failed writes, the memtable is updated last, and
-        // flushes and compactions swap in their new state only after the manifest has it.
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn view(&self) -> Arc<View> {
+        Arc::clone(&self.view.read().unwrap_or_else(|e| e.into_inner()))
     }
+
+    fn update_view(&self, update: impl FnOnce(&mut View)) {
+        let mut current = self.view.write().unwrap_or_else(|e| e.into_inner());
+        let mut view = View::clone(&current);
+        update(&mut view);
+        let old = std::mem::replace(&mut *current, Arc::new(view));
+        drop(current);
+        drop(old); // may free a memtable, which readers needn't wait for
+    }
+
+    fn writer(&self) -> MutexGuard<'_, Writer> {
+        // A panic while holding a lock can't leave things half-updated in a way that matters:
+        // the log poisons itself on failed writes, the memtable is updated last, and flushes
+        // and compactions swap in their new state only after the manifest has it.
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Checks that no log has been cut off if there are writes after it. `finished` are the logs
+/// before `current`, oldest first. A log is made durable before anything is written to the
+/// next, so this isn't what a crash does, and writes from the middle of the history are gone.
+fn check_finished_logs(
+    finished: &[u64],
+    current: u64,
+    path: impl Fn(u64) -> PathBuf,
+) -> Result<()> {
+    let mut later = current;
+    let mut later_writes = false;
+    for &log in finished.iter().rev() {
+        later_writes |= fs::metadata(path(later))?.len() > 0;
+        if later_writes && !wal::is_intact(&path(log))? {
+            return Err(Error::Corruption(format!(
+                "{}: damaged, but there are later writes",
+                path(log).display()
+            )));
+        }
+        later = log;
+    }
+    Ok(())
 }
 
 /// A manifest for a directory from before manifests, when each flushed memtable's SSTable
@@ -474,9 +788,9 @@ fn adopt(
 ) -> Result<Manifest> {
     let mut metas = Vec::new();
     for number in tables.rev() {
-        let table = SsTable::open(&path.join(file_name(number, Kind::Table)))?;
+        let table = SsTable::open(&path.join(file_name(number, Kind::Table)), Arc::default())?;
         let mut entries = 0;
-        for entry in table.range(None, None) {
+        for entry in table.iter() {
             entry?;
             entries += 1;
         }
@@ -491,10 +805,6 @@ fn adopt(
         log_number: logs.find(|&n| n > flushed).unwrap_or(flushed + 1),
         tables: metas,
     })
-}
-
-fn blocks_read(tables: &[Table]) -> u64 {
-    tables.iter().map(|t| t.sst.blocks_read()).sum()
 }
 
 fn check_key(key: &[u8]) -> Result<()> {
@@ -549,7 +859,74 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    #[test]
+    fn writes_wait_only_once_compaction_is_far_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options {
+            sync_writes: false,
+            memtable_flush_threshold: 0,
+            ..Options::default()
+        };
+        let db = Db::open_with(dir.path(), options).unwrap();
+        let tables = || db.shared.view().tables.len();
+        let written = AtomicU64::new(0);
+        thread::scope(|s| {
+            // Holds up the compaction thread, as a long merge would.
+            let merging = db.shared.merging.lock().unwrap();
+            let writer = s.spawn(|| {
+                for i in 0..60u64 {
+                    db.put(&i.to_be_bytes(), b"1").unwrap();
+                    add(&written, 1);
+                }
+            });
+            while !compaction::is_behind(&db.shared.view().table_metas()) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let limit = tables();
+            assert!(limit > 20, "{limit}");
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(tables(), limit);
+            assert_eq!(written.load(Ordering::Relaxed), limit as u64 + 1);
+            // Reads don't wait.
+            assert_eq!(db.scan(None, None).unwrap().len(), limit + 1);
+            drop(merging);
+            writer.join().unwrap();
+        });
+        db.wait_for_background_work().unwrap();
+        assert!(tables() < 8);
+        assert_eq!(db.scan(None, None).unwrap().len(), 60);
+    }
+
+    #[test]
+    fn a_background_failure_is_reported_by_the_next_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        let reason = Error::Corruption("test".into());
+        db.shared.background.fail(Some(reason));
+        assert!(matches!(db.put(b"b", b"1"), Err(Error::Corruption(_))));
+        assert!(matches!(db.delete(b"a"), Err(Error::WalPoisoned)));
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        drop(db);
+        let db = Db::open(dir.path()).unwrap();
+        assert_eq!(db.scan(None, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_write_that_did_not_reach_the_log_is_not_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        db.put(b"a", b"1").unwrap();
+        let log = db.shared.file_path(1, Kind::Log);
+        db.shared.writer().wal.break_file(&log);
+        assert!(matches!(db.put(b"a", b"2"), Err(Error::Io(_))));
+        assert!(matches!(db.put(b"a", b"3"), Err(Error::WalPoisoned)));
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+    }
 
     #[test]
     fn file_names_roundtrip() {
