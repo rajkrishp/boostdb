@@ -86,7 +86,13 @@ Writes wait in two cases, both counted in `Stats::write_stalls`: if the memtable
 the previous one is still being flushed, and if 36 flushed SSTables are waiting to be compacted.
 The second is what happens if writes keep coming faster than a single compaction thread can
 merge, and then a write waits for the running merge, which may be of the whole database. Such a
-wait gets longer as the database grows.
+wait gets longer as the database grows. As many random overwrites as there are keys, at full
+speed, on an Apple M5:
+
+| Keys | Writes that waited | Longest write | Longest write in part 4 |
+|---:|---:|---:|---:|
+| 1M | 0 | 13 ms | 0.8 s |
+| 5M | 6 | 3.8 s | 4.0 s |
 
 If a flush or compaction fails, the next write returns the error, and writes are refused until
 the database is reopened. Reads go on. `Db::wait_for_background_work()` blocks until there is
